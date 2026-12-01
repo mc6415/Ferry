@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, State};
 struct GameList {
     steamapps: String,
     games: Vec<steam::Game>,
+    /// Set when the source is one of this PC's own Steam libraries, which allows moving games.
+    local_library: Option<String>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -26,9 +28,14 @@ struct ImageSource(Mutex<Option<PathBuf>>);
 
 #[tauri::command]
 async fn list_games(source: String, images: State<'_, ImageSource>) -> Result<GameList, String> {
-    let (steamapps, games) = blocking(move || steam::list_games(&source)).await??;
+    let (steamapps, games, local_library) = blocking(move || {
+        let (steamapps, games) = steam::list_games(&source)?;
+        let local = steam::local_library_of(std::path::Path::new(&steamapps));
+        Ok::<_, String>((steamapps, games, local))
+    })
+    .await??;
     *images.0.lock().unwrap() = Some(PathBuf::from(&steamapps));
-    Ok(GameList { steamapps, games })
+    Ok(GameList { steamapps, games, local_library })
 }
 
 /// Serves `ssimg://localhost/<appid>` (header art) and `ssimg://localhost/hero-<appid>`
@@ -100,10 +107,10 @@ fn steam_running() -> bool {
     steam::is_steam_running()
 }
 
-/// Quits Steam (if running) and starts it again so it picks up newly copied games.
+/// Asks Steam to quit (if running) and waits for it to close.
 /// Goes through `steam://` links, so it works with any install (native, Flatpak, Windows).
 #[tauri::command]
-async fn restart_steam(app: AppHandle) -> Result<(), String> {
+async fn quit_steam(app: AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     if steam::is_steam_running() {
         app.opener().open_url("steam://exit", None::<&str>).map_err(|e| e.to_string())?;
@@ -120,16 +127,32 @@ async fn restart_steam(app: AppHandle) -> Result<(), String> {
         if !closed {
             return Err("Steam didn't close within 30 seconds".into());
         }
-        // Give Steam a moment to release its files before relaunching.
+        // Give Steam a moment to release its files.
         blocking(|| std::thread::sleep(std::time::Duration::from_secs(2))).await?;
     }
+    Ok(())
+}
+
+/// Quits Steam (if running) and starts it again so it picks up newly copied games.
+#[tauri::command]
+async fn restart_steam(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    quit_steam(app.clone()).await?;
     app.opener().open_url("steam://open/games", None::<&str>).map_err(|e| e.to_string())
 }
 
 // Tauri commands take their arguments individually from the front end.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>) -> Result<(), String> {
+fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>, mode: Option<String>) -> Result<(), String> {
+    let mode = match mode.as_deref() {
+        None | Some("copy") => copy::Mode::Copy,
+        Some("move") => copy::Mode::Move,
+        Some(other) => return Err(format!("Unknown mode '{other}'")),
+    };
+    if mode == copy::Mode::Move {
+        check_move(&steamapps, &target_library)?;
+    }
     let mut job = state.0.lock().unwrap();
     if job.is_some() {
         return Err("A copy is already running".into());
@@ -144,11 +167,28 @@ fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: Strin
             workers: workers.unwrap_or(copy::DEFAULT_WORKERS),
             unbuffered: unbuffered.unwrap_or(false),
             dynamic: dynamic.unwrap_or(false),
+            mode,
         };
         copy::run(&PathBuf::from(steamapps), &PathBuf::from(target_library), &appids, opts, &cancel, &report);
         use tauri::Manager;
         *app.state::<copy::JobState>().0.lock().unwrap() = None;
     });
+    Ok(())
+}
+
+/// Moving deletes the originals, so only allow it between two different Steam libraries on this
+/// PC (never off a network share), and only while Steam is closed so it can't rewrite a manifest
+/// mid-move.
+fn check_move(source_steamapps: &str, target_library: &str) -> Result<(), String> {
+    let src = steam::resolve_steamapps(source_steamapps)?;
+    let src_lib = steam::local_library_of(&src).ok_or("Games can only be moved between Steam libraries on this PC")?;
+    let same = std::fs::canonicalize(&src_lib).ok().is_some_and(|a| std::fs::canonicalize(target_library).ok() == Some(a));
+    if same {
+        return Err("Pick a different library to move the games to".into());
+    }
+    if steam::is_steam_running() {
+        return Err("Quit Steam before moving games, so it doesn't lose track of them".into());
+    }
     Ok(())
 }
 
@@ -175,41 +215,12 @@ fn cancel_copy(state: State<'_, copy::JobState>) {
     }
 }
 
-/// GTK still paints its own window background and frame under the webview, which shows up
-/// as square corners around our rounded window. Make all of that transparent.
-#[cfg(target_os = "linux")]
-fn clear_gtk_background(win: &tauri::WebviewWindow) {
-    use gtk::prelude::*;
-    let Ok(gtk_win) = win.gtk_window() else { return };
-    let css = gtk::CssProvider::new();
-    if css
-        .load_from_data(b"window, window.background, decoration, .titlebar { background: transparent; box-shadow: none; border: none; }")
-        .is_err()
-    {
-        return;
-    }
-    if let Some(screen) = GtkWindowExt::screen(&gtk_win) {
-        gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
-    gtk_win.set_app_paintable(true);
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .setup(|_app| {
-            #[cfg(target_os = "linux")]
-            {
-                use tauri::Manager;
-                if let Some(win) = _app.get_webview_window("main") {
-                    clear_gtk_background(&win);
-                }
-            }
-            Ok(())
-        })
         .manage(copy::JobState::default())
         .manage(ImageSource::default())
         .register_asynchronous_uri_scheme_protocol("ssimg", |ctx, request, responder| {
@@ -223,6 +234,7 @@ pub fn run() {
             detect_platforms,
             steam_running,
             restart_steam,
+            quit_steam,
             host_os,
             start_copy,
             delete_local,

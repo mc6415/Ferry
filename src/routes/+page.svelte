@@ -43,6 +43,13 @@
   let platforms = $state<Record<string, Platform>>({});
   let libs = $state<Library[]>([]);
   let target = $state(store.get("target"));
+  /** The source's own library, when the source is one of this PC's Steam libraries. */
+  let sourceLib = $state<string | null>(null);
+  // Copying or moving a library onto itself makes no sense, so it's left out of the targets.
+  const targetLibs = $derived(libs.filter((l) => l.path !== sourceLib));
+  $effect(() => {
+    if (targetLibs.length && !targetLibs.some((l) => l.path === target)) target = targetLibs[0].path;
+  });
   let steamRunning = $state(false);
   let loading = $state(false);
   let error = $state("");
@@ -306,11 +313,12 @@
       (t instanceof HTMLInputElement && t.type !== "checkbox") || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement;
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
     // While Settings or a dialog is open, Esc closes it and the list shortcuts stay out of the way.
-    if (settingsOpen || deleteOpen) {
+    if (settingsOpen || deleteOpen || moveOpen) {
       if (e.key === "Escape") {
         e.preventDefault();
         if (settingsOpen) closeSettings();
-        else closeDelete();
+        else if (deleteOpen) closeDelete();
+        else closeMove();
       }
       return;
     }
@@ -481,6 +489,39 @@
     }
   }
 
+  // ---- Moving games between this PC's libraries ----
+  const canMove = $derived(!copying && !!sourceLib && selectedGames.length > 0 && !!target);
+  let moveOpen = $state(false);
+  let moveBtn = $state<HTMLButtonElement>();
+  let quitting = $state(false);
+  let moveError = $state("");
+  const libName = (path: string | null) => libs.find((l) => l.path === path)?.label || path || "";
+
+  function closeMove() {
+    moveOpen = false;
+    moveError = "";
+    moveBtn?.focus();
+  }
+
+  async function quitSteam() {
+    quitting = true;
+    moveError = "";
+    try {
+      await api.quitSteam();
+    } catch (e) {
+      moveError = String(e);
+    } finally {
+      steamRunning = await api.steamRunning().catch(() => steamRunning);
+      quitting = false;
+    }
+  }
+
+  function confirmMove() {
+    moveOpen = false;
+    moveError = "";
+    startCopy("move");
+  }
+
   const canCopy = $derived(!copying && selectedGames.length > 0 && !!target && !notEnoughSpace);
   const spotGame = $derived(games.find((g) => g.appid === spotlight) ?? visible[0] ?? null);
   const spotHero = $derived(spotGame ? heroSrc(spotGame.appid) : null);
@@ -591,6 +632,7 @@
     chevronUp: "M6 15l6-6 6 6",
     chevronDown: "M6 9l6 6 6-6",
     image: "M4 5h16v14H4zM4 15.5l4.5-4.5 4 4 3-3 4.5 4.5M15.5 9h.01",
+    move: "M4 12h13M13 7l5 5-5 5M20 5v14",
     trash: "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3",
     sliders: "M4 6h9M17 6h3M15 4v4M4 12h3M11 12h9M9 10v4M4 18h11M19 18h1M17 16v4",
   } as const;
@@ -628,6 +670,7 @@
     try {
       const res = await api.listGames(source);
       steamapps = res.steamapps;
+      sourceLib = res.localLibrary;
       if (!games.length) {
         cascade = true;
         setTimeout(() => (cascade = false), 900);
@@ -640,6 +683,7 @@
     } catch (e) {
       error = String(e);
       games = [];
+      sourceLib = null;
     } finally {
       loading = false;
     }
@@ -672,8 +716,14 @@
     else visible.forEach((g) => selected.add(g.appid));
   }
 
-  async function startCopy() {
+  /** What the current (or last) job is doing, for its wording. */
+  let jobMode = $state<"copy" | "move">("copy");
+  const doing = $derived(jobMode === "move" ? "Moving" : "Copying");
+  const did = $derived(jobMode === "move" ? "moved" : "copied");
+
+  async function startCopy(mode: "copy" | "move" = "copy") {
     if (!selectedGames.length || !target) return;
+    jobMode = mode;
     store.set("target", target);
     queue = selectedGames.map((g) => ({ appid: g.appid, name: g.name, size: g.sizeOnDisk, status: "pending", message: "" }));
     progress = null;
@@ -685,7 +735,7 @@
     lastSample = null;
     copying = true;
     try {
-      await api.startCopy(steamapps, target, queue.map((q) => q.appid), workers === "dynamic" ? 16 : workers, unbuffered, workers === "dynamic");
+      await api.startCopy(steamapps, target, queue.map((q) => q.appid), workers === "dynamic" ? 16 : workers, unbuffered, workers === "dynamic", mode);
     } catch (e) {
       copying = false;
       error = String(e);
@@ -721,10 +771,11 @@
       progress = null;
       for (const q of queue) if (q.status === "pending") q.status = "cancelled";
       finishedSummary = e.cancelled
-        ? `Cancelled — ${e.succeeded} copied`
-        : `${e.succeeded} copied${e.failed ? `, ${e.failed} failed` : ""}. Restart Steam to see them.`;
+        ? `Cancelled — ${e.succeeded} ${did}`
+        : `${e.succeeded} ${did}${e.failed ? `, ${e.failed} failed` : ""}. ${jobMode === "move" ? "Open" : "Restart"} Steam to see them.`;
       finishedOk = !e.cancelled && e.failed === 0 && e.succeeded > 0;
-      if (!e.cancelled) notify(e.failed ? "Copy finished with errors" : "Copy complete", finishedSummary);
+      const job = jobMode === "move" ? "Move" : "Copy";
+      if (!e.cancelled) notify(e.failed ? `${job} finished with errors` : `${job} complete`, finishedSummary);
       loadLibraries();
       if (source) connect();
     }
@@ -774,7 +825,7 @@
 
 <svelte:window onkeydown={onKey} />
 
-<div class="frame" class:max={maximized}>
+<div class="frame" class:max={maximized} class:square={hostOs === "linux"}>
 <div class="ambient" aria-hidden="true">
   {#key featured}
     {#if featured}<img src={featured} alt="" transition:fade={{ duration: 700 }} />{/if}
@@ -835,7 +886,7 @@
     {#if steamapps && !error && !statsHidden}
       <div class="tiles" title={steamapps} transition:slide={{ duration: 180 }}>
         <button class="tile" class:on={filter === "all"} onclick={() => (filter = "all")}>
-          <span class="num">{Math.round(statCountT.current)}</span><span class="lbl">games on the share</span>
+          <span class="num">{Math.round(statCountT.current)}</span><span class="lbl">{sourceLib ? "games in this library" : "games on the share"}</span>
         </button>
         <div class="tile static"><span class="num">{formatBytes(statBytesT.current)}</span><span class="lbl">total size</span></div>
         <button class="tile" class:on={filter === "missing"} class:hot={stats.missing > 0} onclick={() => (filter = "missing")}>
@@ -1026,7 +1077,7 @@
             <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="10" /><path d="M7.5 12.5l3 3 6-6.5" /></svg>
           </span>
         {/if}
-        <strong>{copying ? (progress ? `Copying ${progress.gameIndex + 1} of ${progress.gameCount}` : "Starting…") : finishedSummary}</strong>
+        <strong>{copying ? (progress ? `${doing} ${progress.gameIndex + 1} of ${progress.gameCount}` : "Starting…") : finishedSummary}</strong>
         {#if copying}
           {#if sparkline}
             <svg class="spark" viewBox="0 0 120 26" width="120" height="26" aria-hidden="true"><polyline points={sparkline} /></svg>
@@ -1056,7 +1107,7 @@
             <span class="cur-name">{progress.name}</span>
             <span class="hint">
               {#if progress.phase === "scanning"}Scanning files… {progress.filesTotal}
-              {:else if progress.phase === "finishing"}Writing manifest
+              {:else if progress.phase === "finishing"}{jobMode === "move" ? "Finishing the move" : "Writing manifest"}
               {:else}{formatBytes(progress.bytesDone)} / {formatBytes(progress.bytesTotal)} · {progress.filesDone}/{progress.filesTotal} files{progress.skippedFiles ? ` (${progress.skippedFiles} unchanged)` : ""}{/if}
             </span>
           </div>
@@ -1085,13 +1136,13 @@
 
   <footer>
     <div class="dest">
-      <label for="target">{@render icon("drive")}Copy to</label>
+      <label for="target">{@render icon("drive")}{sourceLib ? "Copy or move to" : "Copy to"}</label>
       <div class="dest-inner">
         <select id="target" bind:value={target} onchange={() => store.set("target", target)}>
-          {#each libs as l (l.path)}
+          {#each targetLibs as l (l.path)}
             <option value={l.path}>{l.label || l.path} — {formatBytes(l.free_bytes)} free</option>
           {:else}
-            <option value="">No local Steam library found</option>
+            <option value="">{sourceLib ? "No other Steam library on this PC" : "No local Steam library found"}</option>
           {/each}
         </select>
         {#if disk}
@@ -1122,8 +1173,18 @@
         title="Delete the selected games that are installed on this PC"
       >{@render icon("trash", 15)}Delete {installedSelected.length} local</button>
     {/if}
-    <button class="primary big" onclick={startCopy} disabled={copying || !selectedGames.length || !target || notEnoughSpace}>
-      {#if copying}<span class="spinner"></span>Copying…
+    {#if sourceLib && !copying}
+      <button
+        class="big move-btn"
+        bind:this={moveBtn}
+        transition:fade={{ duration: 120 }}
+        disabled={!canMove}
+        onclick={() => (moveOpen = true)}
+        title="Move the selected games to the other library: instant on the same drive, much faster than Steam's own move"
+      >{@render icon("move", 15)}Move {selectedGames.length || ""}</button>
+    {/if}
+    <button class="primary big" onclick={() => startCopy()} disabled={copying || !selectedGames.length || !target || notEnoughSpace}>
+      {#if copying}<span class="spinner"></span>{doing}…
       {:else}{@render icon("download")}Copy {selectedGames.length || ""} game{selectedGames.length === 1 ? "" : "s"} {@render key("Ctrl ↵")}{/if}
     </button>
   </footer>
@@ -1177,6 +1238,40 @@
       </div>
     </div>
   {/if}
+  {#if moveOpen}
+    <div class="scrim" role="presentation" onclick={closeMove} transition:fade={{ duration: 120 }}></div>
+    <div class="dialog-wrap">
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="move-title" aria-describedby="move-desc" transition:fly={{ y: 8, duration: 160, easing: cubicOut }}>
+        <h2 id="move-title">Move {selectedGames.length === 1 ? "this game" : `${selectedGames.length} games`}?</h2>
+        <p class="move-route">
+          <span title={sourceLib}>{libName(sourceLib)}</span>{@render icon("move", 14)}<span title={target}>{libName(target)}</span>
+        </p>
+        <p id="move-desc" class="setting-help">
+          On the same drive this is instant. To another drive, each game is copied and the original removed once the
+          copy has finished{hostOs === "windows" ? "." : ". Proton prefixes, where many games keep their saves, move with them."}
+        </p>
+        <ul class="del-list">
+          {#each selectedGames.slice(0, 6) as g (g.appid)}
+            <li><span>{g.name}</span><span class="count">{formatBytes(g.sizeOnDisk)}</span></li>
+          {/each}
+          {#if selectedGames.length > 6}<li class="more">and {selectedGames.length - 6} more</li>{/if}
+        </ul>
+        {#if steamRunning}
+          <p class="caution">{@render icon("alert", 14)} Steam needs to be closed while games are moved, so it doesn't lose track of them.</p>
+        {/if}
+        {#if moveError}<p class="error">{@render icon("alert", 14)}{moveError}</p>{/if}
+        <div class="settings-foot">
+          <button onclick={closeMove} {@attach (el) => el.focus()}>Cancel</button>
+          {#if steamRunning}
+            <button onclick={quitSteam} disabled={quitting}>
+              {#if quitting}<span class="spinner"></span>Quitting Steam…{:else}Quit Steam{/if}
+            </button>
+          {/if}
+          <button class="primary" onclick={confirmMove} disabled={steamRunning || quitting}>{@render icon("move", 15)}Move</button>
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if deleteOpen}
     <div class="scrim" role="presentation" onclick={closeDelete} transition:fade={{ duration: 120 }}></div>
     <div class="dialog-wrap">
@@ -1203,7 +1298,6 @@
       </div>
     </div>
   {/if}
-  {#if hostOs === "linux"}<div class="repaint" aria-hidden="true"></div>{/if}
 </div>
 
 <style>
@@ -1243,7 +1337,9 @@
   :global(::-webkit-scrollbar-thumb) { background: var(--line); border-radius: 99px; border: 3px solid transparent; background-clip: padding-box; }
   :global(::-webkit-scrollbar-thumb:hover) { background-color: var(--line-strong); }
 
-  /* Rounded window: the OS window is transparent and this box draws the visible window. */
+  /* Rounded window: the OS window is transparent and this box draws the visible window.
+     On Linux the window is opaque with square corners instead (tauri.linux.conf.json):
+     WebKitGTK 2.54 only draws a transparent window properly if it's redrawn every frame. */
   .frame {
     position: fixed; inset: 0; overflow: hidden; contain: paint; color-scheme: dark;
     background: var(--bg); border-radius: 10px;
@@ -1252,16 +1348,8 @@
     content: ""; position: absolute; inset: 0; z-index: 10; border-radius: inherit; pointer-events: none;
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
   }
-  .frame.max { border-radius: 0; }
+  .frame.max, .frame.square { border-radius: 0; }
   .frame.max::after { display: none; }
-  /* WebKitGTK 2.54 workaround: with compositing off, a transparent window only shows regions
-     that were just repainted. This near-invisible layer changes every frame so the whole
-     window is redrawn. Costs some CPU; remove once WebKitGTK fixes transparent windows. */
-  .repaint {
-    position: absolute; inset: -24px; z-index: 11; pointer-events: none;
-    background: rgb(0 0 0 / 0.02); will-change: transform;
-    animation: repaint 3s linear infinite alternate;
-  }
   .app { position: relative; z-index: 2; display: flex; flex-direction: column; height: 100%; }
 
   /* Faint, blurred art of the last selected game */
@@ -1326,6 +1414,9 @@
   button.danger-fill { background: var(--bad); border-color: var(--bad); color: white; font-weight: 600; }
   button.danger-fill:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 85%, white); border-color: color-mix(in srgb, var(--bad) 85%, white); }
   footer .delete-local { height: 40px; }
+  .move-route { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 13px; font-weight: 600; min-width: 0; }
+  .move-route span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .move-route .ic { color: var(--accent-text); }
 
   .winctl { display: flex; gap: 2px; margin-left: 2px; }
   .winctl button { width: 34px; height: 30px; padding: 0; border: none; background: transparent; color: var(--dim); border-radius: 6px; }
@@ -1651,13 +1742,9 @@
   @keyframes pop { 50% { transform: scale(1.2); } }
   @keyframes grow { from { transform: scaleY(0); } }
   @keyframes done-flash { from { background: color-mix(in srgb, var(--ok) 25%, transparent); } }
-  /* Moving the layer (like the old background glows did) damages the whole window every frame. */
-  @keyframes repaint { to { transform: translate(24px, 24px); } }
   @media (prefers-reduced-motion: reduce) {
     * { animation: none !important; transition: none !important; }
     .done-mark circle, .done-mark path { stroke-dashoffset: 0; }
-    /* Not decorative: the window disappears without it on Linux. */
-    .repaint { animation: repaint 3s linear infinite alternate !important; }
   }
 
   /* Short windows (small screens, or high scaling like a handheld at 200%): tighten things up. */

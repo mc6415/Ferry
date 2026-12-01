@@ -972,11 +972,10 @@ dependencies = [
 
 [[package]]
 name = "ferry"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "filetime",
  "fs4",
- "gtk",
  "libc",
  "serde",
  "serde_json",
