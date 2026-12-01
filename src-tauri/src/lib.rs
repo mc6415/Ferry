@@ -1,6 +1,7 @@
 mod copy;
 mod joblog;
 mod net;
+mod readahead;
 mod steam;
 mod trim;
 mod vdf;
@@ -207,7 +208,7 @@ async fn restart_steam(app: AppHandle) -> Result<(), String> {
 // Tauri commands take their arguments individually from the front end.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn start_copy(app: AppHandle, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>, mode: Option<String>) -> Result<(), String> {
+fn start_copy(app: AppHandle, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>, parallel_reads: Option<bool>, mode: Option<String>) -> Result<(), String> {
     let mode = match mode.as_deref() {
         None | Some("copy") => copy::Mode::Copy,
         Some("move") => copy::Mode::Move,
@@ -227,6 +228,7 @@ fn start_copy(app: AppHandle, steamapps: String, target_library: String, appids:
             workers: workers.unwrap_or(copy::DEFAULT_WORKERS),
             unbuffered: unbuffered.unwrap_or(false),
             dynamic: dynamic.unwrap_or(false),
+            parallel_reads: parallel_reads.unwrap_or(false),
             mode,
         };
         copy::run(&PathBuf::from(steamapps), &PathBuf::from(target_library), &appids, opts, &job, &report);
