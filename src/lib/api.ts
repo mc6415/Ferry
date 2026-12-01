@@ -21,6 +21,25 @@ export interface Library {
   total_bytes: number | null;
 }
 
+/** What a copy spends most of its time waiting for. "source" also covers the network. */
+export type WaitingOn = "source" | "destination" | "mixed";
+
+/** One of this PC's network links. */
+export interface Link {
+  name: string;
+  wifi: boolean;
+  mbps: number | null;
+}
+
+/** How a whole batch went. */
+export interface CopySummary {
+  bytes: number;
+  seconds: number;
+  bytesPerSec: number;
+  /** Null when the copy was too short to tell. */
+  waitingOn: WaitingOn | null;
+}
+
 export type CopyEvent =
   | {
       kind: "progress";
@@ -37,9 +56,20 @@ export type CopyEvent =
       currentFile: string;
       /** Files being copied at once right now. */
       workers: number;
+      /** What the last few seconds were mostly spent waiting on. */
+      waitingOn: WaitingOn | null;
     }
   | { kind: "gameDone"; appid: string; name: string; ok: boolean; message: string }
-  | { kind: "finished"; cancelled: boolean; succeeded: number; failed: number };
+  | {
+      kind: "finished";
+      cancelled: boolean;
+      /** Stopped early by "Stop after this game". */
+      stopped: boolean;
+      succeeded: number;
+      failed: number;
+      summary: CopySummary | null;
+      links: Link[];
+    };
 
 export const api = {
   /** `localLibrary` is set when the source is one of this PC's own Steam libraries (games can then be moved). */
@@ -62,6 +92,13 @@ export const api = {
     mode: "copy" | "move" = "copy",
   ) => invoke<void>("start_copy", { steamapps, targetLibrary, appids, workers, unbuffered, dynamic, mode }),
   cancelCopy: () => invoke<void>("cancel_copy"),
+  /** Turns "Stop after this game" on or off for the running copy. */
+  stopAfterGame: (on: boolean) => invoke<void>("stop_after_game", { on }),
+  /** The drive a library is on (e.g. "C:") if it can be TRIMmed from here. Windows only. */
+  trimmableDrive: (library: string) => invoke<string | null>("trimmable_drive", { library }),
+  /** TRIMs the drive a library is on. Windows asks for admin permission first. */
+  trimDrive: (library: string) => invoke<"done" | "declined">("trim_drive", { library }),
+  openLogs: () => invoke<void>("open_logs"),
   /** Deletes local copies; `games` is [appid, library] pairs. Resolves to per-game error messages. */
   deleteLocal: (source: string, games: [string, string][]) => invoke<string[]>("delete_local", { source, games }),
   onCopyEvent: (cb: (e: CopyEvent) => void): Promise<UnlistenFn> =>
@@ -77,6 +114,12 @@ export function formatBytes(n: number | null | undefined): string {
     i++;
   }
   return `${n.toFixed(i >= 3 ? 1 : 0)} ${units[i]}`;
+}
+
+/** e.g. "Ethernet: 2.5 Gbps" */
+export function formatLink(l: Link): string {
+  if (l.mbps == null) return `${l.name}: speed unknown`;
+  return `${l.name}: ${l.mbps >= 1000 ? `${+(l.mbps / 1000).toFixed(1)} Gbps` : `${l.mbps} Mbps`}`;
 }
 
 export function formatDuration(secs: number): string {

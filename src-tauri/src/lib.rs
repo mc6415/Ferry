@@ -1,13 +1,16 @@
 mod copy;
+mod joblog;
+mod net;
 mod steam;
+mod trim;
 mod vdf;
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{AppHandle, Emitter, State};
+use std::sync::atomic::Ordering;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +23,67 @@ struct GameList {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
+}
+
+/// What Ferry is busy with. Copying, deleting and TRIM all change what's on a drive, so only
+/// one can run at a time.
+#[derive(Default)]
+enum Busy {
+    #[default]
+    No,
+    Copying(Arc<copy::Job>),
+    Deleting,
+    Trimming,
+}
+
+#[derive(Default)]
+struct BusyState(Mutex<Busy>);
+
+/// Marks Ferry as no longer busy when dropped.
+struct BusyGuard(AppHandle);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.state::<BusyState>().set(Busy::No);
+    }
+}
+
+impl BusyState {
+    fn set(&self, what: Busy) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = what;
+    }
+
+    /// Switches to `what`, or says what Ferry is already doing.
+    fn begin(&self, what: Busy) -> Result<(), String> {
+        let mut busy = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *busy {
+            Busy::No => {
+                *busy = what;
+                Ok(())
+            }
+            Busy::Copying(_) => Err("Wait for the current copy or move to finish first".into()),
+            Busy::Deleting => Err("Wait for games to finish being deleted first".into()),
+            Busy::Trimming => Err("Wait for TRIM to finish first".into()),
+        }
+    }
+
+    /// The running copy or move, if there is one.
+    fn job(&self) -> Option<Arc<copy::Job>> {
+        match &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            Busy::Copying(job) => Some(job.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn begin(app: &AppHandle, what: Busy) -> Result<BusyGuard, String> {
+    app.state::<BusyState>().begin(what)?;
+    Ok(BusyGuard(app.clone()))
+}
+
+/// Starts a log in Ferry's log folder. `None` if there's nowhere to put it.
+fn start_log(app: &AppHandle, kind: &'static str) -> Option<joblog::JobLog> {
+    app.path().app_log_dir().ok().map(|dir| joblog::JobLog::start(dir, kind))
 }
 
 /// The `steamapps` folder of the connected share, used to serve cached game art.
@@ -41,7 +105,6 @@ async fn list_games(source: String, images: State<'_, ImageSource>) -> Result<Ga
 /// Serves `ssimg://localhost/<appid>` (header art) and `ssimg://localhost/hero-<appid>`
 /// (library banner) from Steam's local art cache on the share.
 fn image_response(app: &AppHandle, request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
-    use tauri::Manager;
     let not_found = || tauri::http::Response::builder().status(404).body(Vec::new()).unwrap();
     let path = request.uri().path().trim_start_matches('/');
     let (hero, appid) = match path.strip_prefix("hero-") {
@@ -144,7 +207,7 @@ async fn restart_steam(app: AppHandle) -> Result<(), String> {
 // Tauri commands take their arguments individually from the front end.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>, mode: Option<String>) -> Result<(), String> {
+fn start_copy(app: AppHandle, steamapps: String, target_library: String, appids: Vec<String>, workers: Option<usize>, unbuffered: Option<bool>, dynamic: Option<bool>, mode: Option<String>) -> Result<(), String> {
     let mode = match mode.as_deref() {
         None | Some("copy") => copy::Mode::Copy,
         Some("move") => copy::Mode::Move,
@@ -153,12 +216,9 @@ fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: Strin
     if mode == copy::Mode::Move {
         check_move(&steamapps, &target_library)?;
     }
-    let mut job = state.0.lock().unwrap();
-    if job.is_some() {
-        return Err("A copy is already running".into());
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    *job = Some(cancel.clone());
+    let kind = if mode == copy::Mode::Move { "move" } else { "copy" };
+    let job = Arc::new(copy::Job { log: start_log(&app, kind), ..copy::Job::default() });
+    let busy = begin(&app, Busy::Copying(job.clone()))?;
     std::thread::spawn(move || {
         let report = |e: copy::Event| {
             let _ = app.emit("copy-event", e);
@@ -169,9 +229,9 @@ fn start_copy(app: AppHandle, state: State<'_, copy::JobState>, steamapps: Strin
             dynamic: dynamic.unwrap_or(false),
             mode,
         };
-        copy::run(&PathBuf::from(steamapps), &PathBuf::from(target_library), &appids, opts, &cancel, &report);
-        use tauri::Manager;
-        *app.state::<copy::JobState>().0.lock().unwrap() = None;
+        copy::run(&PathBuf::from(steamapps), &PathBuf::from(target_library), &appids, opts, &job, &report);
+        // Before `job`, as dropping that waits for the log to be written.
+        drop(busy);
     });
     Ok(())
 }
@@ -195,11 +255,10 @@ fn check_move(source_steamapps: &str, target_library: &str) -> Result<(), String
 /// Deletes the local copies of games. Each entry is (appid, library it's installed in).
 /// Returns one error message per game that couldn't be removed.
 #[tauri::command]
-async fn delete_local(state: State<'_, copy::JobState>, source: String, games: Vec<(String, String)>) -> Result<Vec<String>, String> {
-    if state.0.lock().unwrap().is_some() {
-        return Err("Can't delete while a copy is running".into());
-    }
+async fn delete_local(app: AppHandle, source: String, games: Vec<(String, String)>) -> Result<Vec<String>, String> {
+    let busy = begin(&app, Busy::Deleting)?;
     blocking(move || {
+        let _busy = busy;
         games
             .iter()
             .filter_map(|(appid, library)| steam::delete_local(&source, library, appid).err().map(|e| format!("{appid}: {e}")))
@@ -209,10 +268,66 @@ async fn delete_local(state: State<'_, copy::JobState>, source: String, games: V
 }
 
 #[tauri::command]
-fn cancel_copy(state: State<'_, copy::JobState>) {
-    if let Some(c) = state.0.lock().unwrap().as_ref() {
-        c.store(true, Ordering::Relaxed);
+fn cancel_copy(state: State<'_, BusyState>) {
+    if let Some(job) = state.job() {
+        job.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// Turns "Stop after this game" on or off for the running copy or move.
+#[tauri::command]
+fn stop_after_game(state: State<'_, BusyState>, on: bool) {
+    if let Some(job) = state.job() {
+        job.stop_after_game.store(on, Ordering::Relaxed);
+    }
+}
+
+/// The drive a library is on (e.g. `C:`) if Ferry can TRIM it. Always `None` outside Windows.
+#[tauri::command]
+async fn trimmable_drive(library: String) -> Result<Option<String>, String> {
+    blocking(move || trim::trimmable_drive(&library)).await
+}
+
+/// TRIMs the drive one of this PC's libraries is on. Windows asks for admin permission first.
+#[tauri::command]
+async fn trim_drive(app: AppHandle, window: tauri::WebviewWindow, library: String) -> Result<trim::Outcome, String> {
+    #[cfg(windows)]
+    let hwnd = window.hwnd().map_or(0, |h| h.0 as isize);
+    #[cfg(not(windows))]
+    let hwnd = {
+        let _ = window;
+        0
+    };
+    let busy = begin(&app, Busy::Trimming)?;
+    blocking(move || {
+        let _busy = busy;
+        if !steam::local_libraries().iter().any(|l| l.path == library) {
+            return Err(format!("{library} isn't one of this PC's Steam libraries"));
+        }
+        let drive = trim::trimmable_drive(&library).ok_or("This drive doesn't support TRIM from Ferry")?;
+        let log = start_log(&app, "trim");
+        if let Some(log) = &log {
+            log.add_start(serde_json::json!({ "drive": drive, "freeBytes": fs4::available_space(&library).ok() }));
+        }
+        let result = trim::run(&drive, hwnd);
+        if let Some(log) = &log {
+            log.add("end", match &result {
+                Ok(outcome) => serde_json::json!({ "outcome": outcome }),
+                Err(e) => serde_json::json!({ "outcome": "failed", "error": e }),
+            });
+        }
+        result
+    })
+    .await?
+}
+
+/// Opens the folder with Ferry's logs in the file manager.
+#[tauri::command]
+async fn open_logs(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    app.opener().open_path(dir.display().to_string(), None::<&str>).map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -221,7 +336,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(copy::JobState::default())
+        .manage(BusyState::default())
         .manage(ImageSource::default())
         .register_asynchronous_uri_scheme_protocol("ssimg", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
@@ -238,8 +353,40 @@ pub fn run() {
             host_os,
             start_copy,
             delete_local,
-            cancel_copy
+            cancel_copy,
+            stop_after_game,
+            trimmable_drive,
+            trim_drive,
+            open_logs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_thing_runs_at_a_time() {
+        let state = BusyState::default();
+        let job = Arc::new(copy::Job::default());
+        assert!(state.job().is_none());
+
+        state.begin(Busy::Copying(job.clone())).unwrap();
+        assert!(Arc::ptr_eq(&state.job().unwrap(), &job));
+        assert!(state.begin(Busy::Trimming).is_err());
+        assert!(state.begin(Busy::Deleting).is_err());
+        assert!(state.begin(Busy::Copying(Arc::default())).is_err());
+        assert!(Arc::ptr_eq(&state.job().unwrap(), &job), "a refused start changes nothing");
+
+        for what in [Busy::Trimming, Busy::Deleting] {
+            state.set(Busy::No);
+            state.begin(what).unwrap();
+            assert!(state.begin(Busy::Copying(Arc::default())).is_err());
+            assert!(state.job().is_none());
+        }
+        state.set(Busy::No);
+        assert!(state.begin(Busy::Deleting).is_ok());
+    }
 }

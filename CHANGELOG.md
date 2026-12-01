@@ -3,6 +3,35 @@
 What's new in each version of Ferry. When a version is released, its section here becomes the
 release notes on GitHub.
 
+## 0.7.0
+
+- When a copy or move finishes, Ferry shows its **average speed** and, unless it was too short
+  to tell, what it was **mostly waiting on**: the source (or the network), or the destination
+  drive. If the destination drive is holding things up, it says so during the copy too.
+- After copying from a share, it also shows **this PC's network speed**, which makes it easy to
+  spot a 10 Gbps PC plugged into a 2.5 Gbps port.
+- Added **copy logs**. Each copy or move saves a small log with its speed and timings every
+  second, big and slow files, network speeds, settings and any errors. Logs stay on your PC and
+  old ones are deleted automatically. Open them from Settings. They include game names and
+  folder paths, so check them before sharing.
+- Added **Stop after this game**, which finishes the current game and leaves the rest for
+  later. Click it again to carry on.
+- **Windows:** added **Optimise drive (TRIM)** to Settings, for SSDs that support it. It tells
+  the SSD which space is free, and it's worth a try if one has slowed down after lots of
+  copying. Only Windows' own TRIM tool runs as admin, never Ferry, and Windows asks first.
+- Copying, deleting and TRIM can no longer overlap. Before, a copy could start while games were
+  still being deleted.
+
+This release also includes everything from 0.6.0, which wasn't released on its own:
+
+- Added **Move**, for moving games between Steam libraries on the same PC: instant on the same
+  drive, and a full-speed copy (with the original removed afterwards) to another drive. Steam
+  needs to be closed, and moved games take their Proton prefix with them. Pick one of your
+  libraries as the source to see it.
+- When the source is one of your own libraries, it's no longer offered as a place to copy to.
+- **Linux:** much smoother dragging and scrolling, and no more constant background CPU use. The
+  window now has square corners on Linux.
+
 ## 0.6.0
 
 - Added **Move**, for moving games between Steam libraries on the same PC. It's much faster

@@ -29,6 +29,11 @@
   compression, no Steam download queue.
 - **Safe and resumable.** Steam never sees a half-copied game, interrupted copies pick up
   where they left off, and updates only copy what changed.
+- **See what's slowing a copy down.** Ferry shows whether it's mostly waiting on the source (or
+  network) or the destination drive, along with this PC's network speed, and keeps a log of
+  each copy.
+- **Stop after this game** finishes the current game and leaves the rest for later.
+- **Optimise an SSD (TRIM)** from Settings on Windows.
 - **Live progress.** Speed graph, time left, a per-game queue, and progress on your taskbar.
 - **Restart Steam in one click** when the copy finishes, so the new games show up straight away.
 - **Move games between libraries** on the same PC, much faster than Steam's own move: pick one
@@ -116,6 +121,22 @@ Moving games:
   like any other game, and the original is removed only once the copy has fully succeeded.
 - The game's Proton prefix (`compatdata/<appid>`, where many games keep their saves) moves with
   it. If the new library already has one, the old one is left where it is.
+
+Slow copies:
+
+- **Waiting on** is based on how long Ferry spends reading (the source drive or the network,
+  which it can't tell apart) and writing, closing and renaming files (the destination drive).
+  Short copies don't show it. It can't see an SSD's cache, or say why a drive is slow. A fast
+  copy is always waiting on something, so it doesn't mean there's a problem.
+- Without unbuffered writes, the system can hold writes in memory, which hides a slow drive for
+  a while. Files under 64 MB are always written that way. The logs keep the two kinds apart.
+- The network speeds shown are this PC's links. The other PC's link, or one between switches,
+  could be slower.
+- Logs are JSON Lines files: `%LOCALAPPDATA%\dev.mcoombes.ferry\logs` on Windows, and
+  `~/.local/share/dev.mcoombes.ferry/logs` on Linux. Ferry keeps the latest 50 at most, up to about
+  20 MB. Times under `timesMs` are added up over all the files being copied at once, so they
+  can be longer than the copy took.
+- TRIM runs `defrag <drive>: /L` as admin, after Windows asks. Ferry itself never runs as admin.
 
 ## Develop
 

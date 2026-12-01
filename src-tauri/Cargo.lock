@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "ferry"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "filetime",
  "fs4",
@@ -986,6 +986,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tempfile",
  "walkdir",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 
