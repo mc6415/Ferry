@@ -1,13 +1,16 @@
 //! Copies game folders + manifests from a source `steamapps` into a local library.
 
+use crate::joblog::{self, FileTiming, JobLog, Stats, Summary, WaitingOn};
+use crate::net;
 use crate::steam::{self, Manifest};
 use filetime::FileTime;
 use serde::Serialize;
+use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const BUF_SIZE: usize = 4 * 1024 * 1024;
@@ -21,6 +24,8 @@ pub const MAX_WORKERS: usize = 32;
 /// unbuffered when that's turned on. The other workers stick to smaller files.
 const BIG_FILE: u64 = 64 * 1024 * 1024;
 const BIG_FILE_WORKERS: usize = 4;
+/// Big files are all logged. For smaller ones, only this many of each game's slowest are.
+const LOG_SMALL_FILES: usize = 20;
 /// Unbuffered writes must line up with the disk's sectors. 4 KiB covers 512 B and 4 KiB sectors.
 const ALIGN: usize = 4096;
 
@@ -33,6 +38,22 @@ pub struct CopyOptions {
     /// Pick the number of workers as the copy runs, by watching the speed (see [`Tuner`]).
     pub dynamic: bool,
     pub mode: Mode,
+}
+
+/// A running batch: how to stop it, and how it's going.
+#[derive(Default)]
+pub struct Job {
+    pub cancel: AtomicBool,
+    /// Finish the current game, then stop. Can be turned back off until then.
+    pub stop_after_game: AtomicBool,
+    pub stats: Stats,
+    pub log: Option<JobLog>,
+}
+
+impl Job {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// Copy a game, or move it: copy then remove the original (or just rename it on the same drive).
@@ -141,6 +162,8 @@ pub enum Event {
         current_file: String,
         /// Files being copied at once right now (changes over time with dynamic workers).
         workers: usize,
+        /// What the last few seconds were mostly spent waiting on, once that's clear.
+        waiting_on: Option<WaitingOn>,
     },
     GameDone {
         appid: String,
@@ -150,8 +173,14 @@ pub enum Event {
     },
     Finished {
         cancelled: bool,
+        /// Stopped early by "Stop after this game", with games left to do.
+        stopped: bool,
         succeeded: usize,
         failed: usize,
+        /// Left out if nothing needed copying.
+        summary: Option<Summary>,
+        /// This PC's network links at the end.
+        links: Vec<net::Link>,
     },
 }
 
@@ -184,30 +213,75 @@ pub fn run(
     target_library: &Path,
     appids: &[String],
     opts: CopyOptions,
-    cancel: &AtomicBool,
+    job: &Job,
     report: &(dyn Fn(Event) + Sync),
 ) {
     let opts = CopyOptions { workers: opts.workers.clamp(1, MAX_WORKERS), ..opts };
     let dst_apps = target_library.join("steamapps");
-    let (mut ok, mut failed) = (0, 0);
-    for (i, appid) in appids.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let ctx = GameCtx { index: i, count: appids.len(), appid: appid.clone(), name: appid.clone() };
-        let (name, result) = match opts.mode {
-            Mode::Copy => copy_game(source_steamapps, &dst_apps, ctx, opts, cancel, report),
-            Mode::Move => move_game(source_steamapps, &dst_apps, ctx, opts, cancel, report, true),
-        };
-        let (good, message) = match result {
-            Ok(msg) => (true, msg),
-            Err(CopyError::Cancelled) => (false, "Cancelled".into()),
-            Err(CopyError::Failed(e)) => (false, e),
-        };
-        if good { ok += 1 } else { failed += 1 }
-        report(Event::GameDone { appid: appid.clone(), name, ok: good, message });
+    if let Some(log) = &job.log {
+        log.add_start(json!({
+            "mode": if opts.mode == Mode::Move { "move" } else { "copy" },
+            "workers": if opts.dynamic { json!("dynamic") } else { json!(opts.workers) },
+            "unbuffered": opts.unbuffered,
+            "source": source_steamapps.display().to_string(),
+            "destination": target_library.display().to_string(),
+            "freeBytes": fs4::available_space(target_library).ok(),
+            "games": appids.len(),
+            "links": net::links(),
+        }));
     }
-    report(Event::Finished { cancelled: cancel.load(Ordering::Relaxed), succeeded: ok, failed });
+    let (mut ok, mut failed, mut stopped) = (0, 0, false);
+    let (sampling, stop_sampling) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || joblog::sample_until(&stop_sampling, &job.stats, job.log.as_ref()));
+        // Dropped when this closure ends, however it ends, which stops the sampler.
+        let _sampling = sampling;
+        for (i, appid) in appids.iter().enumerate() {
+            if job.cancelled() {
+                break;
+            }
+            if i > 0 && job.stop_after_game.load(Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
+            let ctx = GameCtx { index: i, count: appids.len(), appid: appid.clone(), name: appid.clone() };
+            if let Some(log) = &job.log {
+                log.add("game", json!({ "appid": appid }));
+            }
+            let (name, result) = match opts.mode {
+                Mode::Copy => copy_game(source_steamapps, &dst_apps, ctx, opts, job, report),
+                Mode::Move => move_game(source_steamapps, &dst_apps, ctx, opts, job, report, true),
+            };
+            let (good, message) = match result {
+                Ok(msg) => (true, msg),
+                Err(CopyError::Cancelled) => (false, "Cancelled".into()),
+                Err(CopyError::Failed(e)) => (false, e),
+            };
+            if good { ok += 1 } else { failed += 1 }
+            if let Some(log) = &job.log {
+                log.add("gameDone", json!({ "appid": appid, "name": name, "ok": good, "message": message }));
+            }
+            report(Event::GameDone { appid: appid.clone(), name, ok: good, message });
+        }
+    });
+    let cancelled = job.cancelled();
+    if let Some(log) = &job.log {
+        log.add_end(&job.stats, json!({
+            "cancelled": cancelled,
+            "stopped": stopped,
+            "succeeded": ok,
+            "failed": failed,
+            "freeBytes": fs4::available_space(target_library).ok(),
+        }));
+    }
+    report(Event::Finished {
+        cancelled,
+        stopped,
+        succeeded: ok,
+        failed,
+        summary: job.stats.summary(),
+        links: net::links(),
+    });
 }
 
 struct GameCtx {
@@ -222,7 +296,7 @@ fn copy_game(
     dst_apps: &Path,
     mut ctx: GameCtx,
     opts: CopyOptions,
-    cancel: &AtomicBool,
+    job: &Job,
     report: &(dyn Fn(Event) + Sync),
 ) -> (String, Result<String, CopyError>) {
     let manifest_name = format!("appmanifest_{}.acf", ctx.appid);
@@ -232,7 +306,7 @@ fn copy_game(
     };
     ctx.name = manifest.name.clone();
     let name = ctx.name.clone();
-    (name, copy_game_inner(src_apps, dst_apps, &manifest, &manifest_name, &ctx, opts, cancel, report))
+    (name, copy_game_inner(src_apps, dst_apps, &manifest, &manifest_name, &ctx, opts, job, report))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,7 +317,7 @@ fn copy_game_inner(
     manifest_name: &str,
     ctx: &GameCtx,
     opts: CopyOptions,
-    cancel: &AtomicBool,
+    job: &Job,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<String, CopyError> {
     let progress = |phase: &'static str, bytes_done, bytes_total, files_done, files_total, skipped_files, current_file: String, workers| {
@@ -260,6 +334,7 @@ fn copy_game_inner(
             skipped_files,
             current_file,
             workers,
+            waiting_on: job.stats.live_waiting_on(),
         })
     };
 
@@ -280,7 +355,7 @@ fn copy_game_inner(
     let mut to_copy = Vec::new();
     let mut skipped = 0usize;
     for entry in walkdir::WalkDir::new(&src_dir).follow_links(false) {
-        if cancel.load(Ordering::Relaxed) {
+        if job.cancelled() {
             return Err(CopyError::Cancelled);
         }
         let entry = entry.map_err(|e| e.to_string())?;
@@ -352,6 +427,7 @@ fn copy_game_inner(
     let first_err: Mutex<Option<CopyError>> = Mutex::new(None);
     let stop = AtomicBool::new(false);
     let workers_left = AtomicUsize::new(workers);
+    let slowest_small: Mutex<Vec<(Duration, Instant, &FileItem, FileTiming)>> = Mutex::new(Vec::new());
 
     let worker = |index: usize| {
         let takes_big = index < big_workers;
@@ -360,7 +436,7 @@ fn copy_game_inner(
         let off = store.as_ptr().align_offset(ALIGN);
         let buf = &mut store[off..off + BUF_SIZE];
         loop {
-            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || job.cancelled() {
                 break;
             }
             if index >= limit.load(Ordering::Relaxed) {
@@ -380,10 +456,19 @@ fn copy_game_inner(
             let Some(item) = item else { break };
             *current.lock().unwrap() = item.rel.display().to_string();
             let unbuffered = opts.unbuffered && item.size >= BIG_FILE;
-            let r = copy_file(&src_dir.join(&item.rel), &dst_dir.join(&item.rel), item, buf, unbuffered, &bytes_done, cancel, &stop);
+            let started = Instant::now();
+            let r = copy_file(&src_dir.join(&item.rel), &dst_dir.join(&item.rel), item, buf, unbuffered, &bytes_done, job, &stop);
             match r {
-                Ok(()) => {
+                Ok(timing) => {
                     files_done.fetch_add(1, Ordering::Relaxed);
+                    if let Some(log) = &job.log {
+                        let took = started.elapsed();
+                        if item.size >= BIG_FILE {
+                            log.add_file(&ctx.appid, &item.rel, item.size, started, took, &timing);
+                        } else {
+                            keep_slowest(&mut slowest_small.lock().unwrap(), (took, started, item, timing));
+                        }
+                    }
                 }
                 Err(e) => {
                     stop.store(true, Ordering::Relaxed);
@@ -395,6 +480,7 @@ fn copy_game_inner(
         workers_left.fetch_sub(1, Ordering::Relaxed);
     };
 
+    let copy_started = Instant::now();
     std::thread::scope(|s| {
         for w in 0..workers {
             let worker = &worker;
@@ -413,6 +499,8 @@ fn copy_game_inner(
                     window_start = (Instant::now(), bytes);
                 }
             }
+            let at_once = limit.load(Ordering::Relaxed).min(workers);
+            job.stats.workers.store(if done { 0 } else { at_once }, Ordering::Relaxed);
             progress(
                 "copying",
                 bytes,
@@ -421,7 +509,7 @@ fn copy_game_inner(
                 files_total,
                 skipped,
                 current.lock().unwrap().clone(),
-                limit.load(Ordering::Relaxed).min(workers),
+                at_once,
             );
             if done {
                 break;
@@ -430,10 +518,17 @@ fn copy_game_inner(
         }
     });
 
+    job.stats.copied_for(copy_started.elapsed());
+    if let Some(log) = &job.log {
+        for (took, started, item, timing) in slowest_small.into_inner().unwrap() {
+            log.add_file(&ctx.appid, &item.rel, item.size, started, took, &timing);
+        }
+    }
+
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
-    if cancel.load(Ordering::Relaxed) {
+    if job.cancelled() {
         return Err(CopyError::Cancelled);
     }
 
@@ -449,6 +544,15 @@ fn copy_game_inner(
     } else {
         format!("Copied {copied_gb:.2} GB")
     })
+}
+
+/// Adds to a list of a game's slowest small files, dropping the quickest once it's full.
+fn keep_slowest<T>(list: &mut Vec<(Duration, Instant, T, FileTiming)>, file: (Duration, Instant, T, FileTiming)) {
+    let at = list.partition_point(|f| f.0 >= file.0);
+    if at < LOG_SMALL_FILES {
+        list.insert(at, file);
+        list.truncate(LOG_SMALL_FILES);
+    }
 }
 
 /// Copies a game's depot manifests, which let Steam validate or patch it without a full verify.
@@ -477,7 +581,7 @@ fn move_game(
     dst_apps: &Path,
     mut ctx: GameCtx,
     opts: CopyOptions,
-    cancel: &AtomicBool,
+    job: &Job,
     report: &(dyn Fn(Event) + Sync),
     try_rename: bool,
 ) -> (String, Result<String, CopyError>) {
@@ -488,7 +592,7 @@ fn move_game(
     };
     ctx.name = manifest.name.clone();
     let name = ctx.name.clone();
-    (name, move_game_inner(src_apps, dst_apps, &manifest, &manifest_name, &ctx, opts, cancel, report, try_rename))
+    (name, move_game_inner(src_apps, dst_apps, &manifest, &manifest_name, &ctx, opts, job, report, try_rename))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,7 +603,7 @@ fn move_game_inner(
     manifest_name: &str,
     ctx: &GameCtx,
     opts: CopyOptions,
-    cancel: &AtomicBool,
+    job: &Job,
     report: &(dyn Fn(Event) + Sync),
     try_rename: bool,
 ) -> Result<String, CopyError> {
@@ -528,6 +632,7 @@ fn move_game_inner(
             skipped_files: 0,
             current_file: what.to_string(),
             workers: 0,
+            waiting_on: None,
         })
     };
 
@@ -558,7 +663,7 @@ fn move_game_inner(
     }
 
     // Another drive: copy it (resuming anything already there), then remove the original.
-    let copied = copy_game_inner(src_apps, dst_apps, manifest, manifest_name, ctx, opts, cancel, report)?;
+    let copied = copy_game_inner(src_apps, dst_apps, manifest, manifest_name, ctx, opts, job, report)?;
     finishing("Removing the original");
     let prefix = move_prefix(src_apps, dst_apps, &ctx.appid, try_rename).map_err(|e| match e {
         CopyError::Failed(e) => CopyError::Failed(format!(
@@ -674,26 +779,36 @@ fn copy_file(
     buf: &mut [u8],
     unbuffered: bool,
     bytes_done: &AtomicU64,
-    cancel: &AtomicBool,
+    job: &Job,
     stop: &AtomicBool,
-) -> Result<(), CopyError> {
+) -> Result<FileTiming, CopyError> {
     let tmp = partial_path(dst);
+    let stats = &job.stats;
+    let mut timing = FileTiming::default();
     let result = (|| {
-        let mut input = File::open(src).map_err(|e| io_err(src, e))?;
+        let t = Instant::now();
+        let input = File::open(src);
+        stats.read(&mut timing, t.elapsed());
+        let mut input = input.map_err(|e| io_err(src, e))?;
         // Unbuffered if asked and the destination supports it, otherwise a normal write.
+        let t = Instant::now();
         let (mut output, mut direct) = match unbuffered.then(|| open_unbuffered(&tmp)) {
             Some(Ok(f)) => (f, true),
             _ => (File::create(&tmp).map_err(|e| io_err(&tmp, e))?, false),
         };
+        stats.finish(&mut timing, t.elapsed());
         let mut written = 0u64;
         #[cfg(unix)]
         let mut first_bytes: Option<[u8; 4]> = None;
         loop {
-            if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            if job.cancelled() || stop.load(Ordering::Relaxed) {
                 return Err(CopyError::Cancelled);
             }
             // Unbuffered writes need whole sectors, so fill the buffer; only the last chunk is short.
-            let n = if direct { read_full(&mut input, buf) } else { input.read(buf) }.map_err(|e| io_err(src, e))?;
+            let t = Instant::now();
+            let n = if direct { read_full(&mut input, buf) } else { input.read(buf) };
+            stats.read(&mut timing, t.elapsed());
+            let n = n.map_err(|e| io_err(src, e))?;
             if n == 0 {
                 break;
             }
@@ -701,31 +816,37 @@ fn copy_file(
             if first_bytes.is_none() && n >= 4 {
                 first_bytes = Some([buf[0], buf[1], buf[2], buf[3]]);
             }
+            let t = Instant::now();
             if direct {
                 let aligned = n - n % ALIGN;
                 match output.write_all(&buf[..aligned]) {
-                    Ok(()) => {}
+                    Ok(()) => stats.wrote(&mut timing, true, aligned, t.elapsed()),
                     // Some filesystems accept the unbuffered open but not the writes: start over normally.
                     Err(_) if written == 0 => {
                         output = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
                         direct = false;
                         output.write_all(&buf[..n]).map_err(|e| io_err(&tmp, e))?;
+                        stats.wrote(&mut timing, false, n, t.elapsed());
                     }
                     Err(e) => return Err(io_err(&tmp, e)),
                 }
                 if direct && aligned < n {
                     // The final partial sector goes through a normal handle.
+                    let t = Instant::now();
                     drop(output);
                     output = OpenOptions::new().append(true).open(&tmp).map_err(|e| io_err(&tmp, e))?;
                     direct = false;
                     output.write_all(&buf[aligned..n]).map_err(|e| io_err(&tmp, e))?;
+                    stats.wrote(&mut timing, false, n - aligned, t.elapsed());
                 }
             } else {
                 output.write_all(&buf[..n]).map_err(|e| io_err(&tmp, e))?;
+                stats.wrote(&mut timing, false, n, t.elapsed());
             }
             written += n as u64;
             bytes_done.fetch_add(n as u64, Ordering::Relaxed);
         }
+        let t = Instant::now();
         drop(output);
 
         #[cfg(unix)]
@@ -742,12 +863,13 @@ fn copy_file(
 
         filetime::set_file_mtime(&tmp, item.mtime).map_err(|e| io_err(&tmp, e))?;
         fs::rename(&tmp, dst).map_err(|e| io_err(dst, e))?;
+        stats.finish(&mut timing, t.elapsed());
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result
+    result.map(|()| timing)
 }
 
 /// Reads until `buf` is full or the file ends (network reads often return less than asked).
@@ -814,10 +936,6 @@ fn atomic_copy_small(src: &Path, dst: &Path) -> Result<(), CopyError> {
     Ok(())
 }
 
-/// Shared handle so a running job can be cancelled from another command.
-#[derive(Default)]
-pub struct JobState(pub Mutex<Option<Arc<AtomicBool>>>);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,12 +960,22 @@ mod tests {
             skipped_files: 0,
             current_file: "a".into(),
             workers: 4,
+            waiting_on: Some(WaitingOn::Destination),
         };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["kind"], "progress");
         for key in ["gameIndex", "gameCount", "bytesDone", "bytesTotal", "filesDone", "filesTotal", "skippedFiles", "currentFile"] {
             assert!(v.get(key).is_some(), "missing {key} in {v}");
         }
+        assert_eq!(v["waitingOn"], "destination");
+
+        let summary = Summary { bytes: 1, seconds: 2.0, bytes_per_sec: 0.5, waiting_on: Some(WaitingOn::Source) };
+        let links = vec![net::Link { name: "eth0".into(), wifi: false, mbps: Some(2500) }];
+        let e = Event::Finished { cancelled: false, stopped: true, succeeded: 1, failed: 0, summary: Some(summary), links };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!((&v["kind"], &v["stopped"]), (&json!("finished"), &json!(true)));
+        assert_eq!((&v["summary"]["bytesPerSec"], &v["summary"]["waitingOn"]), (&json!(0.5), &json!("source")));
+        assert_eq!(v["links"][0], json!({ "name": "eth0", "wifi": false, "mbps": 2500 }));
     }
 
     /// A temp dir on a real disk: /tmp is often tmpfs, which doesn't support O_DIRECT.
@@ -898,8 +1026,9 @@ mod tests {
             let data = pattern(len);
             fs::write(&src, &data).unwrap();
             let done = AtomicU64::new(0);
-            let flag = AtomicBool::new(false);
-            copy_file(&src, &dst, &item_for(&src), buf, true, &done, &flag, &flag).unwrap();
+            let job = Job::default();
+            let f = copy_file(&src, &dst, &item_for(&src), buf, true, &done, &job, &AtomicBool::new(false)).unwrap();
+            assert_eq!(f.direct_bytes + f.buffered_bytes, len as u64, "every byte is counted once");
             assert_eq!(fs::read(&dst).unwrap(), data, "contents differ for {len} bytes");
             assert_eq!(done.load(Ordering::Relaxed), len as u64);
             assert!(!partial_path(&dst).exists());
@@ -923,7 +1052,7 @@ mod tests {
         let events = Mutex::new(Vec::new());
         let report = |e: Event| events.lock().unwrap().push(e);
         let opts = CopyOptions { workers: 16, unbuffered: true, ..CopyOptions::default() };
-        run(&apps, dst.path(), &["7".into()], opts, &AtomicBool::new(false), &report);
+        run(&apps, dst.path(), &["7".into()], opts, &Job::default(), &report);
 
         let out = dst.path().join("steamapps/common/Mixed");
         assert_eq!(fs::read(out.join("big1.pak")).unwrap(), big);
@@ -1001,7 +1130,7 @@ mod tests {
         let report = |e: Event| events.lock().unwrap().push(e);
         let opts = CopyOptions { dynamic: true, ..CopyOptions::default() };
         // Would hang here if parked workers never left.
-        run(&apps, dst.path(), &["8".into()], opts, &AtomicBool::new(false), &report);
+        run(&apps, dst.path(), &["8".into()], opts, &Job::default(), &report);
 
         for i in 0..300 {
             assert_eq!(fs::read(dst.path().join(format!("steamapps/common/Dyn/{i}.dat"))).unwrap(), pattern(i * 53));
@@ -1052,7 +1181,7 @@ mod tests {
     fn move_42(libs: &Libs, try_rename: bool) -> Result<String, CopyError> {
         let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
         let opts = CopyOptions { mode: Mode::Move, ..CopyOptions::default() };
-        move_game(&libs.a, &libs.b, ctx, opts, &AtomicBool::new(false), &|_| {}, try_rename).1
+        move_game(&libs.a, &libs.b, ctx, opts, &Job::default(), &|_| {}, try_rename).1
     }
 
     #[test]
@@ -1061,7 +1190,7 @@ mod tests {
         let events = Mutex::new(Vec::new());
         let report = |e: Event| events.lock().unwrap().push(e);
         let opts = CopyOptions { mode: Mode::Move, ..CopyOptions::default() };
-        run(&libs.a, libs.b.parent().unwrap(), &["42".into()], opts, &AtomicBool::new(false), &report);
+        run(&libs.a, libs.b.parent().unwrap(), &["42".into()], opts, &Job::default(), &report);
 
         assert_moved(&libs.a, &libs.b);
         assert_eq!(fs::read(libs.b.join("compatdata/42/pfx/user.reg")).unwrap(), b"saves live here");
@@ -1111,7 +1240,7 @@ mod tests {
     fn move_refuses_the_same_library() {
         let libs = two_libraries();
         let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
-        let (_, r) = move_game(&libs.a, &libs.a, ctx, CopyOptions::default(), &AtomicBool::new(false), &|_| {}, true);
+        let (_, r) = move_game(&libs.a, &libs.a, ctx, CopyOptions::default(), &Job::default(), &|_| {}, true);
         assert!(r.is_err());
         assert!(libs.a.join("appmanifest_42.acf").is_file());
         assert!(libs.a.join("common/Test Game/game.bin").is_file());
@@ -1121,7 +1250,7 @@ mod tests {
     fn cancelled_move_leaves_the_original_alone() {
         let libs = two_libraries();
         let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
-        let (_, r) = move_game(&libs.a, &libs.b, ctx, CopyOptions::default(), &AtomicBool::new(true), &|_| {}, false);
+        let (_, r) = move_game(&libs.a, &libs.b, ctx, CopyOptions::default(), &Job { cancel: true.into(), ..Job::default() }, &|_| {}, false);
         assert!(matches!(r, Err(CopyError::Cancelled)), "{r:?}");
         assert!(libs.a.join("appmanifest_42.acf").is_file());
         assert!(libs.a.join("common/Test Game/game.bin").is_file());
@@ -1147,8 +1276,8 @@ mod tests {
 
         let events = Mutex::new(Vec::new());
         let report = |e: Event| events.lock().unwrap().push(e);
-        let cancel = AtomicBool::new(false);
-        run(&apps, dst.path(), &["42".into()], CopyOptions::default(), &cancel, &report);
+        let job = Job::default();
+        run(&apps, dst.path(), &["42".into()], CopyOptions::default(), &job, &report);
 
         let out = dst.path().join("steamapps");
         assert_eq!(fs::read(out.join("common/Test Game/data/a.txt")).unwrap(), b"hello");
@@ -1165,12 +1294,110 @@ mod tests {
 
         // Second run: everything is unchanged so nothing should be copied.
         events.lock().unwrap().clear();
-        run(&apps, dst.path(), &["42".into()], CopyOptions::default(), &cancel, &report);
+        run(&apps, dst.path(), &["42".into()], CopyOptions::default(), &job, &report);
         let ev = events.lock().unwrap();
         let msg = ev.iter().find_map(|e| match e {
             Event::GameDone { ok: true, message, .. } => Some(message.clone()),
             _ => None,
         });
         assert_eq!(msg.as_deref(), Some("Copied 0.00 GB (3 unchanged files skipped)"));
+    }
+
+    /// Two small games (1 and 2) to copy from `apps`.
+    fn two_games(apps: &Path) {
+        for id in ["1", "2"] {
+            let acf = format!(r#""AppState" {{ "appid" "{id}" "name" "Game {id}" "installdir" "Game {id}" }}"#);
+            write(&apps.join(format!("appmanifest_{id}.acf")), acf.as_bytes());
+            write(&apps.join(format!("common/Game {id}/a.bin")), &pattern(1000));
+        }
+    }
+
+    #[test]
+    fn stops_after_the_current_game() {
+        let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let apps = src.path().join("steamapps");
+        two_games(&apps);
+        let job = Job::default();
+        let events = Mutex::new(Vec::new());
+        // Asked for while the first game is copying.
+        let report = |e: Event| {
+            if matches!(e, Event::Progress { game_index: 0, .. }) {
+                job.stop_after_game.store(true, Ordering::Relaxed);
+            }
+            events.lock().unwrap().push(e);
+        };
+        run(&apps, dst.path(), &["1".into(), "2".into()], CopyOptions::default(), &job, &report);
+
+        assert!(dst.path().join("steamapps/appmanifest_1.acf").is_file(), "the first game is finished off");
+        assert!(!dst.path().join("steamapps/common/Game 2").exists());
+        let ev = events.lock().unwrap();
+        assert!(matches!(
+            ev.last(),
+            Some(Event::Finished { cancelled: false, stopped: true, succeeded: 1, failed: 0, summary: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn stopping_after_the_last_game_changes_nothing() {
+        let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let apps = src.path().join("steamapps");
+        two_games(&apps);
+        let job = Job { stop_after_game: true.into(), ..Job::default() };
+        let events = Mutex::new(Vec::new());
+        run(&apps, dst.path(), &["2".into()], CopyOptions::default(), &job, &|e| events.lock().unwrap().push(e));
+        assert!(matches!(events.lock().unwrap().last(), Some(Event::Finished { stopped: false, succeeded: 1, .. })));
+    }
+
+    #[test]
+    fn logs_a_whole_batch() {
+        let (src, dst, logs) = (tempfile::tempdir().unwrap(), disk_tempdir(), tempfile::tempdir().unwrap());
+        let apps = src.path().join("steamapps");
+        two_games(&apps);
+        write(&apps.join("common/Game 1/big.bin"), &pattern(BIG_FILE as usize + 5));
+        let job = Job { log: Some(JobLog::start(logs.path().to_path_buf(), "copy")), ..Job::default() };
+        let opts = CopyOptions { unbuffered: true, ..CopyOptions::default() };
+        let ids = ["1".to_string(), "2".into(), "404".into()];
+        run(&apps, dst.path(), &ids, opts, &job, &|_| {});
+        drop(job);
+
+        let path = fs::read_dir(logs.path()).unwrap().next().unwrap().unwrap().path();
+        let text = fs::read_to_string(path).unwrap();
+        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let of = |kind: &str| lines.iter().filter(|l| l["type"] == kind).cloned().collect::<Vec<_>>();
+
+        let start = &lines[0];
+        assert_eq!((&start["type"], &start["mode"]), (&json!("start"), &json!("copy")));
+        assert_eq!((&start["unbuffered"], &start["workers"]), (&json!(true), &json!(4)));
+        assert!(start["links"].is_array());
+
+        let files = of("file");
+        assert_eq!(files.len(), 3);
+        let big = files.iter().find(|f| f["file"] == "big.bin").unwrap();
+        let counted = big["directBytes"].as_u64().unwrap() + big["bufferedBytes"].as_u64().unwrap();
+        assert_eq!(counted, BIG_FILE + 5);
+        assert!(big["to"].as_f64() >= big["from"].as_f64());
+
+        let done = of("gameDone");
+        assert_eq!(done.iter().map(|g| g["ok"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true, false]);
+        assert!(!done[2]["message"].as_str().unwrap().is_empty(), "errors are logged");
+
+        let sampled: u64 =
+            of("sample").iter().map(|s| s["directBytes"].as_u64().unwrap() + s["bufferedBytes"].as_u64().unwrap()).sum();
+        assert_eq!(sampled, BIG_FILE + 5 + 2000, "the samples add up to everything copied");
+
+        let end = lines.last().unwrap();
+        assert_eq!(end["type"], "end");
+        assert_eq!((&end["succeeded"], &end["failed"]), (&json!(2), &json!(1)));
+        assert_eq!(end["summary"]["bytes"], BIG_FILE + 5 + 2000);
+    }
+
+    #[test]
+    fn keeps_only_the_slowest_small_files() {
+        let mut list = Vec::new();
+        for n in (0..50u64).rev().chain(50..100) {
+            keep_slowest(&mut list, (Duration::from_millis(n), Instant::now(), n, FileTiming::default()));
+        }
+        let kept: Vec<u64> = list.iter().map(|f| f.2).collect();
+        assert_eq!(kept, (80..100).rev().collect::<Vec<_>>());
     }
 }

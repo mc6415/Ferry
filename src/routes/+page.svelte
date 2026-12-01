@@ -18,9 +18,12 @@
     localHeroUrl,
     formatBytes,
     formatDuration,
+    formatLink,
     type CopyEvent,
     type Game,
     type Library,
+    type CopySummary,
+    type Link,
     type Platform,
   } from "$lib/api";
 
@@ -418,6 +421,48 @@
     unbuffered = on;
     store.set("unbuffered", on ? "1" : "");
   }
+  // ---- Logs and TRIM ----
+  let logsError = $state("");
+  async function openLogs() {
+    logsError = "";
+    try {
+      await api.openLogs();
+    } catch (e) {
+      logsError = String(e);
+    }
+  }
+
+  /** The target library's drive, if it can be TRIMmed (only ever set on Windows). */
+  let trimDrive = $state<string | null>(null);
+  let trimming = $state(false);
+  let trimResult = $state("");
+  let trimError = $state("");
+  $effect(() => {
+    const library = target;
+    trimDrive = null;
+    if (hostOs !== "windows" || !library) return;
+    let stale = false;
+    api.trimmableDrive(library).then((d) => { if (!stale) trimDrive = d; }).catch(() => {});
+    return () => { stale = true; };
+  });
+
+  async function runTrim() {
+    const drive = trimDrive;
+    if (!drive || copying || trimming) return;
+    trimming = true;
+    trimResult = trimError = "";
+    try {
+      trimResult =
+        (await api.trimDrive(target)) === "done"
+          ? `TRIM finished on ${drive}. The drive cleans up in its own time, so leave this PC on and idle for a while.`
+          : "TRIM wasn't run, as permission wasn't given.";
+    } catch (e) {
+      trimError = String(e);
+    } finally {
+      trimming = false;
+    }
+  }
+
   const settingsDefault = $derived(workers === DEFAULT_WORKERS && !unbuffered);
 
   function closeSettings() {
@@ -430,6 +475,10 @@
   let copying = $state(false);
   let finishedSummary = $state("");
   let finishedOk = $state(false);
+  /** How the last job went. `links` is empty when it didn't use the network. */
+  let result = $state<{ summary: CopySummary; links: Link[] } | null>(null);
+  let fromShare = false;
+  let stopAfter = $state(false);
   let speed = $state(0);
   let lastSample: { t: number; bytes: number; appid: string } | null = null;
 
@@ -490,7 +539,7 @@
   }
 
   // ---- Moving games between this PC's libraries ----
-  const canMove = $derived(!copying && !!sourceLib && selectedGames.length > 0 && !!target);
+  const canMove = $derived(!copying && !trimming && !!sourceLib && selectedGames.length > 0 && !!target);
   let moveOpen = $state(false);
   let moveBtn = $state<HTMLButtonElement>();
   let quitting = $state(false);
@@ -522,7 +571,7 @@
     startCopy("move");
   }
 
-  const canCopy = $derived(!copying && selectedGames.length > 0 && !!target && !notEnoughSpace);
+  const canCopy = $derived(!copying && !trimming && selectedGames.length > 0 && !!target && !notEnoughSpace);
   const spotGame = $derived(games.find((g) => g.appid === spotlight) ?? visible[0] ?? null);
   const spotHero = $derived(spotGame ? heroSrc(spotGame.appid) : null);
 
@@ -722,8 +771,11 @@
   const did = $derived(jobMode === "move" ? "moved" : "copied");
 
   async function startCopy(mode: "copy" | "move" = "copy") {
-    if (!selectedGames.length || !target) return;
+    if (!selectedGames.length || !target || trimming) return;
     jobMode = mode;
+    fromShare = !sourceLib;
+    stopAfter = false;
+    result = null;
     store.set("target", target);
     queue = selectedGames.map((g) => ({ appid: g.appid, name: g.name, size: g.sizeOnDisk, status: "pending", message: "" }));
     progress = null;
@@ -739,6 +791,17 @@
     } catch (e) {
       copying = false;
       error = String(e);
+    }
+  }
+
+  /** Can be turned back off until the current game finishes. */
+  async function toggleStopAfter() {
+    const on = !stopAfter;
+    stopAfter = on;
+    try {
+      await api.stopAfterGame(on);
+    } catch {
+      stopAfter = !on;
     }
   }
 
@@ -769,13 +832,17 @@
     } else {
       copying = false;
       progress = null;
+      const left = queue.filter((q) => q.status === "pending").length;
       for (const q of queue) if (q.status === "pending") q.status = "cancelled";
+      result = e.summary ? { summary: e.summary, links: fromShare ? e.links : [] } : null;
       finishedSummary = e.cancelled
         ? `Cancelled — ${e.succeeded} ${did}`
+        : e.stopped
+          ? `Stopped early — ${e.succeeded} ${did}${e.failed ? `, ${e.failed} failed` : ""}, ${left} still to do`
         : `${e.succeeded} ${did}${e.failed ? `, ${e.failed} failed` : ""}. ${jobMode === "move" ? "Open" : "Restart"} Steam to see them.`;
       finishedOk = !e.cancelled && e.failed === 0 && e.succeeded > 0;
       const job = jobMode === "move" ? "Move" : "Copy";
-      if (!e.cancelled) notify(e.failed ? `${job} finished with errors` : `${job} complete`, finishedSummary);
+      if (!e.cancelled) notify(e.failed ? `${job} finished with errors` : e.stopped ? `${job} stopped early` : `${job} complete`, finishedSummary);
       loadLibraries();
       if (source) connect();
     }
@@ -1089,6 +1156,14 @@
             </span>
           {/if}
           <span class="stat">{isFinite(overall.eta) ? formatDuration(etaT.current) : "–"} left</span>
+          {#if progress && progress.gameIndex + 1 < progress.gameCount}
+            <button
+              class:on={stopAfter}
+              aria-pressed={stopAfter}
+              onclick={toggleStopAfter}
+              title={stopAfter ? "Click to carry on with the rest of the games" : "Finish this game, then leave the rest for later"}
+            >{#if stopAfter}{@render icon("check", 14)}{/if}Stop after this game</button>
+          {/if}
           <button class="danger" onclick={() => api.cancelCopy()}>{@render icon("x", 14)}Cancel</button>
         {:else}
           {#if queue.some((q) => q.status === "done")}
@@ -1108,12 +1183,33 @@
             <span class="hint">
               {#if progress.phase === "scanning"}Scanning files… {progress.filesTotal}
               {:else if progress.phase === "finishing"}{jobMode === "move" ? "Finishing the move" : "Writing manifest"}
-              {:else}{formatBytes(progress.bytesDone)} / {formatBytes(progress.bytesTotal)} · {progress.filesDone}/{progress.filesTotal} files{progress.skippedFiles ? ` (${progress.skippedFiles} unchanged)` : ""}{/if}
+              {:else}{formatBytes(progress.bytesDone)} / {formatBytes(progress.bytesTotal)} · {progress.filesDone}/{progress.filesTotal} files{progress.skippedFiles ? ` (${progress.skippedFiles} unchanged)` : ""}{progress.waitingOn === "destination" ? " · waiting on the destination drive" : ""}{/if}
             </span>
           </div>
           <div class="bar thin"><div style="width:{progress.bytesTotal ? (progress.bytesDone / progress.bytesTotal) * 100 : 0}%"></div></div>
           <div class="file" title={progress.currentFile}>{progress.currentFile}</div>
         {/if}
+      {/if}
+      {#if !copying && result}
+        {@const w = result.summary.waitingOn}
+        <p class="result">
+          <span>Averaged {formatBytes(result.summary.bytesPerSec)}/s</span>
+          {#if w}
+            <span>
+              {w === "destination" ? "Mostly waiting on the destination drive"
+                : w === "source" ? `Mostly waiting on the source${result.links.length ? " or network" : " drive"}`
+                : "Waiting on both the source and the destination"}
+            </span>
+          {/if}
+          {#if result.links.length}
+            <span title="This PC's network links. The other PC's link, or one in between, could be slower.">{result.links.map(formatLink).join(", ")}</span>
+          {/if}
+          <button class="link" onclick={openLogs}>Open logs</button>
+        </p>
+        {#if w === "destination"}
+          <p class="result">If it's an SSD that slowed down partway through, leaving this PC on and idle for a while may help it recover.</p>
+        {/if}
+        {#if logsError}<p class="error">{@render icon("alert", 14)}{logsError}</p>{/if}
       {/if}
       {#if restartError}<p class="error">{@render icon("alert", 14)}{restartError}</p>{/if}
       <ul class="queue">
@@ -1169,6 +1265,7 @@
         class="danger delete-local"
         bind:this={deleteBtn}
         transition:fade={{ duration: 120 }}
+        disabled={trimming}
         onclick={() => (deleteOpen = true)}
         title="Delete the selected games that are installed on this PC"
       >{@render icon("trash", 15)}Delete {installedSelected.length} local</button>
@@ -1183,7 +1280,7 @@
         title="Move the selected games to the other library: instant on the same drive, much faster than Steam's own move"
       >{@render icon("move", 15)}Move {selectedGames.length || ""}</button>
     {/if}
-    <button class="primary big" onclick={() => startCopy()} disabled={copying || !selectedGames.length || !target || notEnoughSpace}>
+    <button class="primary big" onclick={() => startCopy()} disabled={!canCopy}>
       {#if copying}<span class="spinner"></span>{doing}…
       {:else}{@render icon("download")}Copy {selectedGames.length || ""} game{selectedGames.length === 1 ? "" : "s"} {@render key("Ctrl ↵")}{/if}
     </button>
@@ -1230,6 +1327,33 @@
           speed keeps dropping and recovering during big copies: it gives a steadier speed and uses less memory,
           but usually isn't faster overall.
         </p>
+      </div>
+
+      {#if trimDrive}
+        <div class="setting">
+          <div class="setting-title">Optimise drive (TRIM)</div>
+          <p class="setting-help">
+            Tells the SSD which space on {trimDrive} is free, so it can clean up in its own time. Windows already does
+            this regularly, so it may not change much, but it's worth a try if an SSD has slowed down after lots of
+            copying. Windows will ask for admin permission.
+          </p>
+          <button class="small" disabled={copying || trimming || deleting} onclick={runTrim}>
+            {#if trimming}<span class="spinner"></span>Optimising…{:else}Optimise {trimDrive}{/if}
+          </button>
+          <div role="status">{#if trimResult}<p class="setting-help after">{trimResult}</p>{/if}</div>
+          {#if trimError}<p class="error">{@render icon("alert", 14)}{trimError}</p>{/if}
+        </div>
+      {/if}
+
+      <div class="setting">
+        <div class="setting-title">Copy logs</div>
+        <p class="setting-help">
+          Each copy or move saves a small log of its speed, what it was waiting on, and this PC's network speed. Logs
+          stay on this PC, and old ones are deleted automatically. They include game names and folder paths, so check
+          them before sharing.
+        </p>
+        <button class="small" onclick={openLogs}>{@render icon("folder", 14)}Open logs folder</button>
+        {#if logsError}<p class="error">{@render icon("alert", 14)}{logsError}</p>{/if}
       </div>
 
       <div class="settings-foot">
@@ -1384,6 +1508,7 @@
     position: absolute; z-index: 9; top: 62px; right: 16px; width: min(400px, calc(100% - 32px));
     background: var(--panel); border: 1px solid var(--line-strong); border-radius: 10px;
     box-shadow: 0 18px 50px rgb(0 0 0 / 0.5); padding: 16px 18px 14px;
+    max-height: calc(100% - 78px); overflow-y: auto;
   }
   .settings-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
   .settings-head h2 { margin: 0; font-family: var(--display); font-weight: 600; font-size: 20px; letter-spacing: 0.01em; }
@@ -1391,6 +1516,7 @@
   .setting { padding: 12px 0 4px; border-top: 1px solid var(--line); }
   .setting-title { font-weight: 600; font-size: 14px; }
   .setting-help { margin: 4px 0 10px; color: var(--dim); font-size: 13px; line-height: 1.45; }
+  .setting-help.after { margin: 8px 0 4px; }
   .setting .seg { width: fit-content; }
   .setting .seg .count { margin-left: 6px; font-size: 11px; }
   .caution { display: flex; align-items: center; gap: 7px; margin: 10px 0 6px; color: var(--warn); font-size: 12.5px; }
@@ -1673,10 +1799,15 @@
   .job > :not(.job-art) { position: relative; }
   .job.running { border-color: color-mix(in srgb, var(--g, var(--accent)) 45%, var(--line)); transition: border-color 0.4s ease; }
   .spark { flex-shrink: 0; }
+  @media (max-width: 900px) { .spark { display: none; } }
   .spark polyline { fill: none; stroke: var(--g, var(--accent)); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
-  .job-head { display: flex; align-items: center; gap: 12px; }
-  .job-head strong { flex: 1; font-family: var(--display); font-size: 19px; font-weight: 600; }
+  .job-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .job-head strong { flex: 1 0 auto; max-width: 100%; font-family: var(--display); font-size: 19px; font-weight: 600; }
   .job-head button { height: 30px; font-size: 13px; }
+  .job-head button.on { border-color: var(--accent); color: var(--accent-text); }
+  .result { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 0; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .result .link { height: auto; padding: 0; border: none; background: none; color: var(--accent-text); font-size: inherit; }
+  .result .link:hover:not(:disabled) { background: none; text-decoration: underline; }
   .stat { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .bar { height: 6px; background: var(--panel-3); border-radius: 3px; overflow: hidden; }
   .bar.thin { height: 3px; }
@@ -1685,7 +1816,7 @@
   .cur-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .current .hint { margin: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .file { font-family: ui-monospace, "Cascadia Code", monospace; font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .queue { list-style: none; margin: 0; padding: 8px 0 0; overflow-y: auto; border-top: 1px solid var(--line); }
+  .queue { list-style: none; margin: 0; padding: 8px 0 0; overflow: hidden auto; border-top: 1px solid var(--line); }
   .queue li { display: grid; grid-template-columns: 16px 40px 1fr auto; gap: 10px; align-items: center; padding: 3px 6px; margin: 0 -6px; border-radius: 4px; font-size: 13px; }
   .qthumb { width: 40px; height: 19px; object-fit: cover; border-radius: 2px; }
   .queue li.pending .qthumb, .queue li.cancelled .qthumb { opacity: 0.4; filter: grayscale(1); }
