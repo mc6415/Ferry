@@ -42,15 +42,25 @@ export type CopyEvent =
   | { kind: "finished"; cancelled: boolean; succeeded: number; failed: number };
 
 export const api = {
-  listGames: (source: string) => invoke<{ steamapps: string; games: Game[] }>("list_games", { source }),
+  /** `localLibrary` is set when the source is one of this PC's own Steam libraries (games can then be moved). */
+  listGames: (source: string) =>
+    invoke<{ steamapps: string; games: Game[]; localLibrary: string | null }>("list_games", { source }),
   localLibraries: () => invoke<Library[]>("local_libraries"),
   detectPlatforms: (steamapps: string, installdirs: Record<string, string>) =>
     invoke<Record<string, Platform>>("detect_platforms", { steamapps, installdirs }),
   steamRunning: () => invoke<boolean>("steam_running"),
   restartSteam: () => invoke<void>("restart_steam"),
+  quitSteam: () => invoke<void>("quit_steam"),
   hostOs: () => invoke<string>("host_os"),
-  startCopy: (steamapps: string, targetLibrary: string, appids: string[], workers: number, unbuffered: boolean, dynamic: boolean) =>
-    invoke<void>("start_copy", { steamapps, targetLibrary, appids, workers, unbuffered, dynamic }),
+  startCopy: (
+    steamapps: string,
+    targetLibrary: string,
+    appids: string[],
+    workers: number,
+    unbuffered: boolean,
+    dynamic: boolean,
+    mode: "copy" | "move" = "copy",
+  ) => invoke<void>("start_copy", { steamapps, targetLibrary, appids, workers, unbuffered, dynamic, mode }),
   cancelCopy: () => invoke<void>("cancel_copy"),
   /** Deletes local copies; `games` is [appid, library] pairs. Resolves to per-game error messages. */
   deleteLocal: (source: string, games: [string, string][]) => invoke<string[]>("delete_local", { source, games }),

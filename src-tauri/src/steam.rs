@@ -237,6 +237,16 @@ pub fn list_games(source: &str) -> Result<(String, Vec<Game>), String> {
     Ok((display_path(&steamapps), games))
 }
 
+/// If `steamapps` is the `steamapps` folder of one of this PC's Steam libraries, returns that
+/// library's path, as listed by [`local_libraries`].
+pub fn local_library_of(steamapps: &Path) -> Option<String> {
+    let canon = fs::canonicalize(steamapps).ok()?;
+    local_libraries()
+        .into_iter()
+        .find(|l| fs::canonicalize(Path::new(&l.path).join("steamapps")).ok().as_ref() == Some(&canon))
+        .map(|l| l.path)
+}
+
 /// Removes a game from a local Steam library: the app manifest first (so Steam never sees an
 /// installed game with missing files), then its install folder and depot manifests.
 /// Proton prefixes, shader caches and cloud saves are left alone.
@@ -260,7 +270,7 @@ pub fn delete_local(source: &str, library: &str, appid: &str) -> Result<(), Stri
 }
 
 /// The deleting part of [`delete_local`], for an already-checked `steamapps` folder.
-fn remove_game(apps: &Path, appid: &str) -> Result<(), String> {
+pub(crate) fn remove_game(apps: &Path, appid: &str) -> Result<(), String> {
     let manifest_path = apps.join(format!("appmanifest_{appid}.acf"));
     // read_manifest rejects installdirs that could escape `common`.
     let m = read_manifest(&manifest_path)?;

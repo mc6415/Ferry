@@ -3,6 +3,20 @@
 What's new in each version of Ferry. When a version is released, its section here becomes the
 release notes on GitHub.
 
+## 0.6.0
+
+- Added **Move**, for moving games between Steam libraries on the same PC. It's much faster
+  than Steam's own "Move install folder": instant on the same drive, and a full-speed copy
+  (with the original removed afterwards) to another drive. Pick one of your libraries as the
+  source to see it.
+- Moved games take their Proton prefix with them, where many games keep their saves.
+- Steam needs to be closed while moving, and the Move dialog can quit it for you.
+- When the source is one of your own libraries, it's no longer offered as a place to copy to.
+- **Linux:** much smoother dragging and scrolling, and no more background CPU use. The window
+  was redrawing itself constantly (about a full CPU core) to work around a WebKitGTK bug with
+  rounded, see-through windows. It's now opaque with square corners on Linux. Windows keeps its
+  rounded corners.
+
 ## 0.5.2
 
 - The stats tiles and the game banner can now be hidden, to make room for the list on small

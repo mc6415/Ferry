@@ -31,6 +31,8 @@
   where they left off, and updates only copy what changed.
 - **Live progress.** Speed graph, time left, a per-game queue, and progress on your taskbar.
 - **Restart Steam in one click** when the copy finishes, so the new games show up straight away.
+- **Move games between libraries** on the same PC, much faster than Steam's own move: pick one
+  of your libraries as the source and press **Move**. Instant on the same drive.
 - **Delete local copies** of installed games from the app, e.g. to copy one again. Only the
   copy on the PC running Ferry is removed, never the share.
 - **Tunable** in Settings: parallel file copies (4, 8, 16, or Dynamic to tune itself as it
@@ -106,6 +108,15 @@ Details:
   copy.
 - Cover art comes from Steam's art cache on the share, falling back to the Steam CDN.
 
+Moving games:
+
+- **Move** appears when the source is one of the PC's own Steam libraries. It needs Steam to
+  be closed, so Steam can't rewrite a manifest mid-move (the dialog can quit it for you).
+- On the same drive the game's folder is renamed, which is instant. To another drive it's copied
+  like any other game, and the original is removed only once the copy has fully succeeded.
+- The game's Proton prefix (`compatdata/<appid>`, where many games keep their saves) moves with
+  it. If the new library already has one, the old one is left where it is.
+
 ## Develop
 
 ```sh
@@ -130,10 +141,11 @@ produces a `-setup.exe` (NSIS) installer.
 > it first. When upgrading `@tauri-apps/cli`, replace it with that version's template and
 > re-apply the change marked `Ferry:`.
 
-> **Linux note:** WebKitGTK 2.54 has bugs with transparent windows, which the rounded window
-> relies on. The app sets `WEBKIT_DISABLE_COMPOSITING_MODE=1` at startup and keeps a
-> near-invisible moving layer (`.repaint`) so the whole window redraws. Both can be removed once
-> WebKitGTK fixes transparent windows.
+> **Linux note:** the window is opaque with square corners on Linux
+> (`src-tauri/tauri.linux.conf.json`). WebKitGTK 2.54 only draws a transparent window properly if
+> the whole window is redrawn every frame, which cost about a CPU core and made the app sluggish.
+> Windows keeps the rounded, transparent window. The Linux file replaces the whole window entry
+> in `tauri.conf.json`, so keep the two in sync.
 
 ## Releases
 

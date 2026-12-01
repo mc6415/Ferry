@@ -32,11 +32,20 @@ pub struct CopyOptions {
     pub unbuffered: bool,
     /// Pick the number of workers as the copy runs, by watching the speed (see [`Tuner`]).
     pub dynamic: bool,
+    pub mode: Mode,
+}
+
+/// Copy a game, or move it: copy then remove the original (or just rename it on the same drive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Copy,
+    Move,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        Self { workers: DEFAULT_WORKERS, unbuffered: false, dynamic: false }
+        Self { workers: DEFAULT_WORKERS, unbuffered: false, dynamic: false, mode: Mode::Copy }
     }
 }
 
@@ -186,7 +195,10 @@ pub fn run(
             break;
         }
         let ctx = GameCtx { index: i, count: appids.len(), appid: appid.clone(), name: appid.clone() };
-        let (name, result) = copy_game(source_steamapps, &dst_apps, ctx, opts, cancel, report);
+        let (name, result) = match opts.mode {
+            Mode::Copy => copy_game(source_steamapps, &dst_apps, ctx, opts, cancel, report),
+            Mode::Move => move_game(source_steamapps, &dst_apps, ctx, opts, cancel, report, true),
+        };
         let (good, message) = match result {
             Ok(msg) => (true, msg),
             Err(CopyError::Cancelled) => (false, "Cancelled".into()),
@@ -428,6 +440,20 @@ fn copy_game_inner(
     // 5. Depot manifests (lets Steam validate/patch without a full verify), then the app manifest
     //    last so Steam never sees a half-copied game as installed.
     progress("finishing", bytes_total, bytes_total, files_total, files_total, skipped, manifest_name.to_string(), 0);
+    copy_depot_manifests(src_apps, dst_apps, manifest);
+    atomic_copy_small(&src_apps.join(manifest_name), &dst_apps.join(manifest_name))?;
+
+    let copied_gb = bytes_total as f64 / 1e9;
+    Ok(if skipped > 0 {
+        format!("Copied {copied_gb:.2} GB ({skipped} unchanged files skipped)")
+    } else {
+        format!("Copied {copied_gb:.2} GB")
+    })
+}
+
+/// Copies a game's depot manifests, which let Steam validate or patch it without a full verify.
+/// Best effort: Steam copes without them.
+fn copy_depot_manifests(src_apps: &Path, dst_apps: &Path, manifest: &Manifest) {
     let dst_cache = dst_apps.join("depotcache");
     for (depot, mid) in &manifest.depots {
         let fname = format!("{depot}_{mid}.manifest");
@@ -437,14 +463,195 @@ fn copy_game_inner(
             let _ = atomic_copy_small(&src, &dst_cache.join(&fname));
         }
     }
-    atomic_copy_small(&src_apps.join(manifest_name), &dst_apps.join(manifest_name))?;
+}
 
-    let copied_gb = bytes_total as f64 / 1e9;
-    Ok(if skipped > 0 {
-        format!("Copied {copied_gb:.2} GB ({skipped} unchanged files skipped)")
-    } else {
-        format!("Copied {copied_gb:.2} GB")
-    })
+/// Moves a game between two Steam libraries on this PC.
+///
+/// On the same drive the install folder is simply renamed, which is instant. Otherwise (or if
+/// part of the game is already at the destination) it's copied like any other game, and the
+/// original is removed only once the copy has fully succeeded. Its Proton prefix moves with it.
+///
+/// `try_rename` is only turned off by tests, to exercise the copy path on one drive.
+fn move_game(
+    src_apps: &Path,
+    dst_apps: &Path,
+    mut ctx: GameCtx,
+    opts: CopyOptions,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(Event) + Sync),
+    try_rename: bool,
+) -> (String, Result<String, CopyError>) {
+    let manifest_name = format!("appmanifest_{}.acf", ctx.appid);
+    let manifest = match steam::read_manifest(&src_apps.join(&manifest_name)) {
+        Ok(m) => m,
+        Err(e) => return (ctx.name, Err(e.into())),
+    };
+    ctx.name = manifest.name.clone();
+    let name = ctx.name.clone();
+    (name, move_game_inner(src_apps, dst_apps, &manifest, &manifest_name, &ctx, opts, cancel, report, try_rename))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_game_inner(
+    src_apps: &Path,
+    dst_apps: &Path,
+    manifest: &Manifest,
+    manifest_name: &str,
+    ctx: &GameCtx,
+    opts: CopyOptions,
+    cancel: &AtomicBool,
+    report: &(dyn Fn(Event) + Sync),
+    try_rename: bool,
+) -> Result<String, CopyError> {
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(src_apps), fs::canonicalize(dst_apps))
+        && a == b
+    {
+        return Err("The game is already in that library".to_string().into());
+    }
+    let src_dir = src_apps.join("common").join(&manifest.installdir);
+    let dst_dir = dst_apps.join("common").join(&manifest.installdir);
+    if !src_dir.is_dir() {
+        return Err(format!("Game folder not found: {}", src_dir.display()).into());
+    }
+    let finishing = |what: &str| {
+        let size = manifest.size_on_disk;
+        report(Event::Progress {
+            game_index: ctx.index,
+            game_count: ctx.count,
+            appid: ctx.appid.clone(),
+            name: ctx.name.clone(),
+            phase: "finishing",
+            bytes_done: size,
+            bytes_total: size,
+            files_done: 0,
+            files_total: 0,
+            skipped_files: 0,
+            current_file: what.to_string(),
+            workers: 0,
+        })
+    };
+
+    // Same drive: rename the folder. Only into an empty spot, so an existing folder at the
+    // destination is never merged into or replaced.
+    if try_rename && fs::symlink_metadata(&dst_dir).is_err() {
+        let common = dst_apps.join("common");
+        fs::create_dir_all(&common).map_err(|e| io_err(&common, e))?;
+        if fs::rename(&src_dir, &dst_dir).is_ok() {
+            finishing("Moving manifests");
+            let undo_folder = || {
+                let _ = fs::rename(&dst_dir, &src_dir);
+            };
+            let prefix = match move_prefix(src_apps, dst_apps, &ctx.appid, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    undo_folder();
+                    return Err(e);
+                }
+            };
+            if let Err(e) = move_manifests(src_apps, dst_apps, manifest, manifest_name) {
+                undo_folder();
+                prefix.undo(src_apps, dst_apps, &ctx.appid);
+                return Err(e);
+            }
+            return Ok(format!("Moved instantly (same drive){}", prefix.note()));
+        }
+    }
+
+    // Another drive: copy it (resuming anything already there), then remove the original.
+    let copied = copy_game_inner(src_apps, dst_apps, manifest, manifest_name, ctx, opts, cancel, report)?;
+    finishing("Removing the original");
+    let prefix = move_prefix(src_apps, dst_apps, &ctx.appid, try_rename).map_err(|e| match e {
+        CopyError::Failed(e) => CopyError::Failed(format!(
+            "Copied, but couldn't move its Proton prefix, so the original was kept: {e}"
+        )),
+        other => other,
+    })?;
+    steam::remove_game(src_apps, &ctx.appid)
+        .map_err(|e| format!("Copied, but couldn't remove the original: {e}"))?;
+    Ok(format!("{copied}, original removed{}", prefix.note()))
+}
+
+/// After a same-drive rename: puts the depot and app manifests in the new library and removes
+/// them from the old one. On failure the old library's app manifest is left in place.
+fn move_manifests(src_apps: &Path, dst_apps: &Path, manifest: &Manifest, manifest_name: &str) -> Result<(), CopyError> {
+    copy_depot_manifests(src_apps, dst_apps, manifest);
+    let (src, dst) = (src_apps.join(manifest_name), dst_apps.join(manifest_name));
+    atomic_copy_small(&src, &dst)?;
+    if let Err(e) = fs::remove_file(&src) {
+        let _ = fs::remove_file(&dst);
+        return Err(io_err(&src, e));
+    }
+    for (depot, mid) in &manifest.depots {
+        let _ = fs::remove_file(src_apps.join("depotcache").join(format!("{depot}_{mid}.manifest")));
+    }
+    Ok(())
+}
+
+/// What happened to a game's Proton prefix during a move.
+#[derive(Debug, PartialEq)]
+enum PrefixMove {
+    /// There wasn't one (e.g. a native game, or on Windows).
+    None,
+    Moved { renamed: bool },
+    /// The new library already had one, so the old one was left alone.
+    KeptOld,
+}
+
+impl PrefixMove {
+    fn note(&self) -> &'static str {
+        match self {
+            PrefixMove::KeptOld => ". Its Proton prefix stayed in the old library, as the new one already had one",
+            _ => "",
+        }
+    }
+
+    /// Best-effort undo, for when a same-drive move has to be rolled back.
+    fn undo(&self, src_apps: &Path, dst_apps: &Path, appid: &str) {
+        if *self == (PrefixMove::Moved { renamed: true }) {
+            let _ = fs::rename(dst_apps.join("compatdata").join(appid), src_apps.join("compatdata").join(appid));
+        }
+    }
+}
+
+/// Moves a game's Proton prefix (`compatdata/<appid>`, where many games keep their saves) to
+/// the new library, since Steam looks for it in the library the game is installed in.
+fn move_prefix(src_apps: &Path, dst_apps: &Path, appid: &str, try_rename: bool) -> Result<PrefixMove, CopyError> {
+    let src = src_apps.join("compatdata").join(appid);
+    if !fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+        return Ok(PrefixMove::None);
+    }
+    let dst = dst_apps.join("compatdata").join(appid);
+    if fs::symlink_metadata(&dst).is_ok() {
+        return Ok(PrefixMove::KeptOld);
+    }
+    let parent = dst_apps.join("compatdata");
+    fs::create_dir_all(&parent).map_err(|e| io_err(&parent, e))?;
+    if try_rename && fs::rename(&src, &dst).is_ok() {
+        return Ok(PrefixMove::Moved { renamed: true });
+    }
+    if let Err(e) = copy_tree(&src, &dst) {
+        let _ = fs::remove_dir_all(&dst);
+        return Err(e);
+    }
+    fs::remove_dir_all(&src).map_err(|e| io_err(&src, e))?;
+    Ok(PrefixMove::Moved { renamed: false })
+}
+
+/// Plain recursive copy that keeps symlinks as symlinks (Proton prefixes are full of them).
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), CopyError> {
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let target = dst.join(entry.path().strip_prefix(src).unwrap());
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| io_err(&target, e))?;
+        } else if ft.is_symlink() {
+            copy_symlink(entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target).map_err(|e| io_err(&target, e))?;
+        }
+    }
+    Ok(())
 }
 
 fn is_up_to_date(dst: &Path, item: &FileItem) -> bool {
@@ -715,7 +922,7 @@ mod tests {
 
         let events = Mutex::new(Vec::new());
         let report = |e: Event| events.lock().unwrap().push(e);
-        let opts = CopyOptions { workers: 16, unbuffered: true, dynamic: false };
+        let opts = CopyOptions { workers: 16, unbuffered: true, ..CopyOptions::default() };
         run(&apps, dst.path(), &["7".into()], opts, &AtomicBool::new(false), &report);
 
         let out = dst.path().join("steamapps/common/Mixed");
@@ -803,6 +1010,123 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, Event::GameDone { ok: true, .. })));
         // Starts with 4 copying, not all 16 threads.
         assert!(ev.iter().any(|e| matches!(e, Event::Progress { phase: "copying", workers: 4, .. })));
+    }
+
+    /// Two Steam libraries on the same disk, with game 42 installed in the first.
+    struct Libs {
+        _dir: tempfile::TempDir,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    fn two_libraries() -> Libs {
+        let dir = disk_tempdir();
+        let a = dir.path().join("A/steamapps");
+        let b = dir.path().join("B/steamapps");
+        write(
+            &a.join("appmanifest_42.acf"),
+            br#""AppState" { "appid" "42" "name" "Test Game" "installdir" "Test Game"
+               "InstalledDepots" { "43" { "manifest" "999" } } }"#,
+        );
+        write(&a.join("depotcache/43_999.manifest"), b"depot");
+        write(&a.join("common/Test Game/game.bin"), &pattern(3 * 1024 * 1024 + 7));
+        write(&a.join("common/Test Game/data/a.txt"), b"hello");
+        write(&a.join("compatdata/42/pfx/user.reg"), b"saves live here");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("pfx", a.join("compatdata/42/link")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        Libs { _dir: dir, a, b }
+    }
+
+    /// Checks game 42 ended up fully in `to` and is completely gone from `from`.
+    fn assert_moved(from: &Path, to: &Path) {
+        assert_eq!(fs::read(to.join("common/Test Game/game.bin")).unwrap(), pattern(3 * 1024 * 1024 + 7));
+        assert_eq!(fs::read(to.join("common/Test Game/data/a.txt")).unwrap(), b"hello");
+        assert!(to.join("appmanifest_42.acf").is_file());
+        assert!(to.join("depotcache/43_999.manifest").is_file());
+        assert!(!from.join("appmanifest_42.acf").exists());
+        assert!(!from.join("common/Test Game").exists());
+        assert!(!from.join("depotcache/43_999.manifest").exists());
+    }
+
+    fn move_42(libs: &Libs, try_rename: bool) -> Result<String, CopyError> {
+        let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
+        let opts = CopyOptions { mode: Mode::Move, ..CopyOptions::default() };
+        move_game(&libs.a, &libs.b, ctx, opts, &AtomicBool::new(false), &|_| {}, try_rename).1
+    }
+
+    #[test]
+    fn move_on_the_same_drive_renames_everything_across() {
+        let libs = two_libraries();
+        let events = Mutex::new(Vec::new());
+        let report = |e: Event| events.lock().unwrap().push(e);
+        let opts = CopyOptions { mode: Mode::Move, ..CopyOptions::default() };
+        run(&libs.a, libs.b.parent().unwrap(), &["42".into()], opts, &AtomicBool::new(false), &report);
+
+        assert_moved(&libs.a, &libs.b);
+        assert_eq!(fs::read(libs.b.join("compatdata/42/pfx/user.reg")).unwrap(), b"saves live here");
+        assert!(!libs.a.join("compatdata/42").exists());
+        let ev = events.lock().unwrap();
+        let msg = ev.iter().find_map(|e| match e {
+            Event::GameDone { ok: true, message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        assert!(msg.as_deref().is_some_and(|m| m.contains("instantly")), "{msg:?}");
+    }
+
+    #[test]
+    fn move_to_another_drive_copies_then_removes_the_original() {
+        let libs = two_libraries();
+        let msg = move_42(&libs, false).unwrap();
+        assert!(msg.contains("original removed"), "{msg}");
+        assert_moved(&libs.a, &libs.b);
+        assert_eq!(fs::read(libs.b.join("compatdata/42/pfx/user.reg")).unwrap(), b"saves live here");
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(libs.b.join("compatdata/42/link")).unwrap(), Path::new("pfx"));
+        assert!(!libs.a.join("compatdata/42").exists());
+    }
+
+    #[test]
+    fn move_finishes_a_partial_copy_already_at_the_destination() {
+        let libs = two_libraries();
+        // An earlier, interrupted copy left part of the game behind.
+        write(&libs.b.join("common/Test Game/data/a.txt"), b"hello");
+        let msg = move_42(&libs, true).unwrap();
+        assert!(msg.contains("original removed"), "never merges by renaming: {msg}");
+        assert_moved(&libs.a, &libs.b);
+    }
+
+    #[test]
+    fn move_keeps_the_old_prefix_if_the_new_library_has_one() {
+        let libs = two_libraries();
+        write(&libs.b.join("compatdata/42/pfx/user.reg"), b"newer saves");
+        let msg = move_42(&libs, true).unwrap();
+        assert!(msg.contains("Proton prefix stayed"), "{msg}");
+        assert_moved(&libs.a, &libs.b);
+        assert_eq!(fs::read(libs.a.join("compatdata/42/pfx/user.reg")).unwrap(), b"saves live here");
+        assert_eq!(fs::read(libs.b.join("compatdata/42/pfx/user.reg")).unwrap(), b"newer saves");
+    }
+
+    #[test]
+    fn move_refuses_the_same_library() {
+        let libs = two_libraries();
+        let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
+        let (_, r) = move_game(&libs.a, &libs.a, ctx, CopyOptions::default(), &AtomicBool::new(false), &|_| {}, true);
+        assert!(r.is_err());
+        assert!(libs.a.join("appmanifest_42.acf").is_file());
+        assert!(libs.a.join("common/Test Game/game.bin").is_file());
+    }
+
+    #[test]
+    fn cancelled_move_leaves_the_original_alone() {
+        let libs = two_libraries();
+        let ctx = GameCtx { index: 0, count: 1, appid: "42".into(), name: "42".into() };
+        let (_, r) = move_game(&libs.a, &libs.b, ctx, CopyOptions::default(), &AtomicBool::new(true), &|_| {}, false);
+        assert!(matches!(r, Err(CopyError::Cancelled)), "{r:?}");
+        assert!(libs.a.join("appmanifest_42.acf").is_file());
+        assert!(libs.a.join("common/Test Game/game.bin").is_file());
+        assert!(libs.a.join("compatdata/42/pfx/user.reg").is_file());
+        assert!(!libs.b.join("appmanifest_42.acf").exists());
     }
 
     #[test]
