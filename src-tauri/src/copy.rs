@@ -2,6 +2,7 @@
 
 use crate::joblog::{self, FileTiming, JobLog, Stats, Summary, WaitingOn};
 use crate::net;
+use crate::readahead::{self, AlignedBuf};
 use crate::steam::{self, Manifest};
 use filetime::FileTime;
 use serde::Serialize;
@@ -24,6 +25,9 @@ pub const MAX_WORKERS: usize = 32;
 /// unbuffered when that's turned on. The other workers stick to smaller files.
 const BIG_FILE: u64 = 64 * 1024 * 1024;
 const BIG_FILE_WORKERS: usize = 4;
+/// Files at least this big count when parallel reads share out their readers. Smaller ones are
+/// over too quickly to matter.
+const STREAM_FILE: u64 = 4 * 1024 * 1024;
 /// Big files are all logged. For smaller ones, only this many of each game's slowest are.
 const LOG_SMALL_FILES: usize = 20;
 /// Unbuffered writes must line up with the disk's sectors. 4 KiB covers 512 B and 4 KiB sectors.
@@ -37,6 +41,8 @@ pub struct CopyOptions {
     pub unbuffered: bool,
     /// Pick the number of workers as the copy runs, by watching the speed (see [`Tuner`]).
     pub dynamic: bool,
+    /// Read different parts of a big file at once when there's little else being copied.
+    pub parallel_reads: bool,
     pub mode: Mode,
 }
 
@@ -66,7 +72,13 @@ pub enum Mode {
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        Self { workers: DEFAULT_WORKERS, unbuffered: false, dynamic: false, mode: Mode::Copy }
+        Self {
+            workers: DEFAULT_WORKERS,
+            unbuffered: false,
+            dynamic: false,
+            parallel_reads: false,
+            mode: Mode::Copy,
+        }
     }
 }
 
@@ -162,6 +174,8 @@ pub enum Event {
         current_file: String,
         /// Files being copied at once right now (changes over time with dynamic workers).
         workers: usize,
+        /// Files actually being copied.
+        active: usize,
         /// What the last few seconds were mostly spent waiting on, once that's clear.
         waiting_on: Option<WaitingOn>,
     },
@@ -170,6 +184,8 @@ pub enum Event {
         name: String,
         ok: bool,
         message: String,
+        /// Left out if nothing needed copying.
+        summary: Option<Summary>,
     },
     Finished {
         cancelled: bool,
@@ -223,6 +239,7 @@ pub fn run(
             "mode": if opts.mode == Mode::Move { "move" } else { "copy" },
             "workers": if opts.dynamic { json!("dynamic") } else { json!(opts.workers) },
             "unbuffered": opts.unbuffered,
+            "parallelReads": opts.parallel_reads,
             "source": source_steamapps.display().to_string(),
             "destination": target_library.display().to_string(),
             "freeBytes": fs4::available_space(target_library).ok(),
@@ -231,6 +248,7 @@ pub fn run(
         }));
     }
     let (mut ok, mut failed, mut stopped) = (0, 0, false);
+    let mut longest_write = Duration::ZERO;
     let (sampling, stop_sampling) = mpsc::channel::<()>();
     std::thread::scope(|s| {
         s.spawn(move || joblog::sample_until(&stop_sampling, &job.stats, job.log.as_ref()));
@@ -248,6 +266,7 @@ pub fn run(
             if let Some(log) = &job.log {
                 log.add("game", json!({ "appid": appid }));
             }
+            let before = job.stats.totals();
             let (name, result) = match opts.mode {
                 Mode::Copy => copy_game(source_steamapps, &dst_apps, ctx, opts, job, report),
                 Mode::Move => move_game(source_steamapps, &dst_apps, ctx, opts, job, report, true),
@@ -258,15 +277,23 @@ pub fn run(
                 Err(CopyError::Failed(e)) => (false, e),
             };
             if good { ok += 1 } else { failed += 1 }
+            let totals = job.stats.totals().since(&before);
+            let game_longest_write = job.stats.take_longest_write();
+            longest_write = longest_write.max(game_longest_write);
+            let summary = totals.summary(game_longest_write);
             if let Some(log) = &job.log {
-                log.add("gameDone", json!({ "appid": appid, "name": name, "ok": good, "message": message }));
+                let fields = json!({ "appid": appid, "name": name, "ok": good, "message": message });
+                log.add_game_done(totals, &summary, fields);
             }
-            report(Event::GameDone { appid: appid.clone(), name, ok: good, message });
+            report(Event::GameDone { appid: appid.clone(), name, ok: good, message, summary });
         }
     });
     let cancelled = job.cancelled();
+    // After the sampler has stopped, so its last sample is included.
+    let totals = job.stats.totals();
+    let summary = totals.summary(longest_write);
     if let Some(log) = &job.log {
-        log.add_end(&job.stats, json!({
+        log.add_end(totals, &summary, json!({
             "cancelled": cancelled,
             "stopped": stopped,
             "succeeded": ok,
@@ -279,7 +306,7 @@ pub fn run(
         stopped,
         succeeded: ok,
         failed,
-        summary: job.stats.summary(),
+        summary,
         links: net::links(),
     });
 }
@@ -334,6 +361,7 @@ fn copy_game_inner(
             skipped_files,
             current_file,
             workers,
+            active: job.stats.active.load(Ordering::Relaxed),
             waiting_on: job.stats.live_waiting_on(),
         })
     };
@@ -421,6 +449,8 @@ fn copy_game_inner(
     let big_workers = workers.min(BIG_FILE_WORKERS);
     let next_big = AtomicUsize::new(0);
     let next_small = AtomicUsize::new(0);
+    // Files of at least STREAM_FILE being copied right now, which parallel reads make room for.
+    let streams = AtomicUsize::new(0);
     let files_done = AtomicUsize::new(0);
     let bytes_done = AtomicU64::new(0);
     let current = Mutex::new(String::new());
@@ -432,9 +462,7 @@ fn copy_game_inner(
     let worker = |index: usize| {
         let takes_big = index < big_workers;
         // Aligned so it can be used for unbuffered writes.
-        let mut store = vec![0u8; BUF_SIZE + ALIGN];
-        let off = store.as_ptr().align_offset(ALIGN);
-        let buf = &mut store[off..off + BUF_SIZE];
+        let mut buf = AlignedBuf::new(BUF_SIZE, ALIGN);
         loop {
             if stop.load(Ordering::Relaxed) || job.cancelled() {
                 break;
@@ -456,11 +484,22 @@ fn copy_game_inner(
             let Some(item) = item else { break };
             *current.lock().unwrap() = item.rel.display().to_string();
             let unbuffered = opts.unbuffered && item.size >= BIG_FILE;
+            let is_stream = item.size >= STREAM_FILE;
+            if is_stream {
+                streams.fetch_add(1, Ordering::Relaxed);
+            }
+            job.stats.active.fetch_add(1, Ordering::Relaxed);
+            let share_reads = (opts.parallel_reads && item.size >= BIG_FILE).then_some(&streams);
             let started = Instant::now();
-            let r = copy_file(&src_dir.join(&item.rel), &dst_dir.join(&item.rel), item, buf, unbuffered, &bytes_done, job, &stop);
+            let r = copy_file(&src_dir.join(&item.rel), &dst_dir.join(&item.rel), item, &mut buf, unbuffered, share_reads, &bytes_done, job, &stop);
+            job.stats.active.fetch_sub(1, Ordering::Relaxed);
+            if is_stream {
+                streams.fetch_sub(1, Ordering::Relaxed);
+            }
             match r {
                 Ok(timing) => {
                     files_done.fetch_add(1, Ordering::Relaxed);
+                    job.stats.file_done();
                     if let Some(log) = &job.log {
                         let took = started.elapsed();
                         if item.size >= BIG_FILE {
@@ -632,6 +671,7 @@ fn move_game_inner(
             skipped_files: 0,
             current_file: what.to_string(),
             workers: 0,
+            active: 0,
             waiting_on: None,
         })
     };
@@ -778,6 +818,7 @@ fn copy_file(
     item: &FileItem,
     buf: &mut [u8],
     unbuffered: bool,
+    share_reads: Option<&AtomicUsize>,
     bytes_done: &AtomicU64,
     job: &Job,
     stop: &AtomicBool,
@@ -786,65 +827,60 @@ fn copy_file(
     let stats = &job.stats;
     let mut timing = FileTiming::default();
     let result = (|| {
+        // Opened here even for parallel reads, so a missing file fails before anything's created.
         let t = Instant::now();
         let input = File::open(src);
-        stats.read(&mut timing, t.elapsed());
+        stats.opened(&mut timing, t.elapsed());
         let mut input = input.map_err(|e| io_err(src, e))?;
-        // Unbuffered if asked and the destination supports it, otherwise a normal write.
         let t = Instant::now();
-        let (mut output, mut direct) = match unbuffered.then(|| open_unbuffered(&tmp)) {
-            Some(Ok(f)) => (f, true),
-            _ => (File::create(&tmp).map_err(|e| io_err(&tmp, e))?, false),
-        };
+        let mut output = Output::create(&tmp, unbuffered)?;
         stats.finish(&mut timing, t.elapsed());
-        let mut written = 0u64;
         #[cfg(unix)]
         let mut first_bytes: Option<[u8; 4]> = None;
-        loop {
-            if job.cancelled() || stop.load(Ordering::Relaxed) {
-                return Err(CopyError::Cancelled);
-            }
-            // Unbuffered writes need whole sectors, so fill the buffer; only the last chunk is short.
-            let t = Instant::now();
-            let n = if direct { read_full(&mut input, buf) } else { input.read(buf) };
-            stats.read(&mut timing, t.elapsed());
-            let n = n.map_err(|e| io_err(src, e))?;
-            if n == 0 {
-                break;
-            }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut write = |data: &[u8], output: &mut Output, timing: &mut FileTiming| {
             #[cfg(unix)]
-            if first_bytes.is_none() && n >= 4 {
-                first_bytes = Some([buf[0], buf[1], buf[2], buf[3]]);
+            if first_bytes.is_none() && data.len() >= 4 {
+                first_bytes = Some([data[0], data[1], data[2], data[3]]);
             }
-            let t = Instant::now();
-            if direct {
-                let aligned = n - n % ALIGN;
-                match output.write_all(&buf[..aligned]) {
-                    Ok(()) => stats.wrote(&mut timing, true, aligned, t.elapsed()),
-                    // Some filesystems accept the unbuffered open but not the writes: start over normally.
-                    Err(_) if written == 0 => {
-                        output = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
-                        direct = false;
-                        output.write_all(&buf[..n]).map_err(|e| io_err(&tmp, e))?;
-                        stats.wrote(&mut timing, false, n, t.elapsed());
-                    }
-                    Err(e) => return Err(io_err(&tmp, e)),
-                }
-                if direct && aligned < n {
-                    // The final partial sector goes through a normal handle.
+            output.write(data, stats, timing)?;
+            bytes_done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            Ok::<(), CopyError>(())
+        };
+        let check_stop = || {
+            if job.cancelled() || stop.load(Ordering::Relaxed) { Err(CopyError::Cancelled) } else { Ok(()) }
+        };
+
+        if let Some(streams) = share_reads {
+            drop(input);
+            // Share out as many reads as there'd be with a full set of big files.
+            let allowed = || BIG_FILE_WORKERS / streams.load(Ordering::Relaxed).max(1);
+            readahead::read_in_order(src, item.size, BUF_SIZE, ALIGN, &allowed, |chunks| {
+                loop {
+                    check_stop()?;
                     let t = Instant::now();
-                    drop(output);
-                    output = OpenOptions::new().append(true).open(&tmp).map_err(|e| io_err(&tmp, e))?;
-                    direct = false;
-                    output.write_all(&buf[aligned..n]).map_err(|e| io_err(&tmp, e))?;
-                    stats.wrote(&mut timing, false, n - aligned, t.elapsed());
+                    let chunk = chunks.next();
+                    stats.read(&mut timing, t.elapsed());
+                    let Some((data, len)) = chunk.map_err(|e| io_err(src, e))? else {
+                        return Ok::<(), CopyError>(());
+                    };
+                    write(&data[..len], &mut output, &mut timing)?;
+                    chunks.recycle(data);
                 }
-            } else {
-                output.write_all(&buf[..n]).map_err(|e| io_err(&tmp, e))?;
-                stats.wrote(&mut timing, false, n, t.elapsed());
+            })?;
+        } else {
+            loop {
+                check_stop()?;
+                // Unbuffered writes need whole sectors, so fill the buffer; only the last chunk is short.
+                let t = Instant::now();
+                let n = if output.direct { read_full(&mut input, buf) } else { input.read(buf) };
+                stats.read(&mut timing, t.elapsed());
+                let n = n.map_err(|e| io_err(src, e))?;
+                if n == 0 {
+                    break;
+                }
+                write(&buf[..n], &mut output, &mut timing)?;
             }
-            written += n as u64;
-            bytes_done.fetch_add(n as u64, Ordering::Relaxed);
         }
         let t = Instant::now();
         drop(output);
@@ -870,6 +906,68 @@ fn copy_file(
         let _ = fs::remove_file(&tmp);
     }
     result.map(|()| timing)
+}
+
+/// A destination file being written from start to end.
+struct Output<'a> {
+    path: &'a Path,
+    /// Only `None` while it's being reopened.
+    file: Option<File>,
+    /// Writing unbuffered.
+    direct: bool,
+    written: u64,
+}
+
+impl<'a> Output<'a> {
+    /// Unbuffered if asked and the destination supports it, otherwise a normal write.
+    fn create(path: &'a Path, unbuffered: bool) -> Result<Self, CopyError> {
+        let (file, direct) = match unbuffered.then(|| open_unbuffered(path)) {
+            Some(Ok(f)) => (f, true),
+            _ => (File::create(path).map_err(|e| io_err(path, e))?, false),
+        };
+        Ok(Self { path, file: Some(file), direct, written: 0 })
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.file.as_mut().ok_or_else(|| io::Error::other("the file isn't open"))?.write_all(data)
+    }
+
+    /// Adds `data` to the end. While `direct`, it has to be aligned, and whole sectors long
+    /// unless it's the last of the file.
+    fn write(&mut self, data: &[u8], stats: &Stats, timing: &mut FileTiming) -> Result<(), CopyError> {
+        let path = self.path;
+        let err = |e| io_err(path, e);
+        let t = Instant::now();
+        if self.direct {
+            let aligned = data.len() - data.len() % ALIGN;
+            match self.write_all(&data[..aligned]) {
+                Ok(()) => stats.wrote(timing, true, aligned, t.elapsed()),
+                // Some filesystems accept the unbuffered open but not the writes: start over normally.
+                Err(_) if self.written == 0 => {
+                    self.file = Some(File::create(path).map_err(err)?);
+                    self.direct = false;
+                    self.write_all(data).map_err(err)?;
+                    stats.wrote(timing, false, data.len(), t.elapsed());
+                }
+                Err(e) => return Err(err(e)),
+            }
+            if self.direct && aligned < data.len() {
+                // The final partial sector goes through a normal handle.
+                let t = Instant::now();
+                // Closed first, so it's never open both ways at once.
+                self.file = None;
+                self.file = Some(OpenOptions::new().append(true).open(path).map_err(err)?);
+                self.direct = false;
+                self.write_all(&data[aligned..]).map_err(err)?;
+                stats.wrote(timing, false, data.len() - aligned, t.elapsed());
+            }
+        } else {
+            self.write_all(data).map_err(err)?;
+            stats.wrote(timing, false, data.len(), t.elapsed());
+        }
+        self.written += data.len() as u64;
+        Ok(())
+    }
 }
 
 /// Reads until `buf` is full or the file ends (network reads often return less than asked).
@@ -960,6 +1058,7 @@ mod tests {
             skipped_files: 0,
             current_file: "a".into(),
             workers: 4,
+            active: 1,
             waiting_on: Some(WaitingOn::Destination),
         };
         let v = serde_json::to_value(&e).unwrap();
@@ -969,12 +1068,21 @@ mod tests {
         }
         assert_eq!(v["waitingOn"], "destination");
 
-        let summary = Summary { bytes: 1, seconds: 2.0, bytes_per_sec: 0.5, waiting_on: Some(WaitingOn::Source) };
+        let summary = Summary {
+            bytes: 1,
+            files: 3,
+            seconds: 2.0,
+            bytes_per_sec: 0.5,
+            waiting_on: Some(WaitingOn::Source),
+            destination_seconds: 18.0,
+            longest_write_ms: 2187.0,
+        };
         let links = vec![net::Link { name: "eth0".into(), wifi: false, mbps: Some(2500) }];
         let e = Event::Finished { cancelled: false, stopped: true, succeeded: 1, failed: 0, summary: Some(summary), links };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!((&v["kind"], &v["stopped"]), (&json!("finished"), &json!(true)));
         assert_eq!((&v["summary"]["bytesPerSec"], &v["summary"]["waitingOn"]), (&json!(0.5), &json!("source")));
+        assert_eq!((&v["summary"]["destinationSeconds"], &v["summary"]["longestWriteMs"]), (&json!(18.0), &json!(2187.0)));
         assert_eq!(v["links"][0], json!({ "name": "eth0", "wifi": false, "mbps": 2500 }));
     }
 
@@ -1013,26 +1121,115 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), (ALIGN * 2) as u64);
     }
 
+    /// Copies one file every way Ferry can, and checks the copy is identical each time.
     #[test]
-    fn unbuffered_copy_handles_any_size() {
+    fn every_way_of_copying_handles_any_size() {
         let dir = disk_tempdir();
-        let mut store = vec![0u8; BUF_SIZE + ALIGN];
-        let off = store.as_ptr().align_offset(ALIGN);
-        let buf = &mut store[off..off + BUF_SIZE];
-        // Empty, under a sector, exactly aligned, and several buffers plus an odd tail.
-        for len in [0, 100, ALIGN * 3, BUF_SIZE, 2 * BUF_SIZE + 12345] {
+        let mut buf = AlignedBuf::new(BUF_SIZE, ALIGN);
+        // Empty, under a sector, exactly aligned, and several buffers with and without an odd tail.
+        for len in [0, 100, ALIGN * 3, BUF_SIZE, 2 * BUF_SIZE + 12345, 9 * BUF_SIZE, 9 * BUF_SIZE + 1] {
             let src = dir.path().join(format!("src-{len}"));
             let dst = dir.path().join(format!("dst-{len}"));
             let data = pattern(len);
             fs::write(&src, &data).unwrap();
-            let done = AtomicU64::new(0);
-            let job = Job::default();
-            let f = copy_file(&src, &dst, &item_for(&src), buf, true, &done, &job, &AtomicBool::new(false)).unwrap();
-            assert_eq!(f.direct_bytes + f.buffered_bytes, len as u64, "every byte is counted once");
-            assert_eq!(fs::read(&dst).unwrap(), data, "contents differ for {len} bytes");
-            assert_eq!(done.load(Ordering::Relaxed), len as u64);
-            assert!(!partial_path(&dst).exists());
+            for unbuffered in [false, true] {
+                // One read at a time, then parallel reads with the file to itself and with company.
+                for streams in [None, Some(1), Some(2), Some(50)] {
+                    let what = format!("{len} bytes, unbuffered {unbuffered}, streams {streams:?}");
+                    let _ = fs::remove_file(&dst);
+                    let (done, job, streams) = (AtomicU64::new(0), Job::default(), streams.map(AtomicUsize::new));
+                    let stop = AtomicBool::new(false);
+                    let f = copy_file(&src, &dst, &item_for(&src), &mut buf, unbuffered, streams.as_ref(), &done, &job, &stop)
+                        .unwrap();
+                    assert!(fs::read(&dst).unwrap() == data, "contents differ: {what}");
+                    assert_eq!(done.load(Ordering::Relaxed), len as u64, "{what}");
+                    assert_eq!(f.direct_bytes + f.buffered_bytes, len as u64, "every byte is counted once: {what}");
+                    assert!(!partial_path(&dst).exists(), "{what}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn parallel_reads_leave_nothing_behind_when_they_fail_or_stop() {
+        let dir = disk_tempdir();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::write(&src, pattern(3 * BUF_SIZE)).unwrap();
+        let mut buf = AlignedBuf::new(BUF_SIZE, ALIGN);
+        let mut copy = |size: u64, job: &Job| {
+            let item = FileItem { size, ..item_for(&src) };
+            let (streams, stop) = (AtomicUsize::new(1), AtomicBool::new(false));
+            copy_file(&src, &dst, &item, &mut buf, true, Some(&streams), &AtomicU64::new(0), job, &stop)
+        };
+        // Shorter than it was when it was scanned.
+        assert!(matches!(copy(3 * BUF_SIZE as u64 + 1, &Job::default()), Err(CopyError::Failed(e)) if e.contains("shorter")));
+        let cancelled = Job { cancel: true.into(), ..Job::default() };
+        assert!(matches!(copy(3 * BUF_SIZE as u64, &cancelled), Err(CopyError::Cancelled)));
+        assert!(!dst.exists() && !partial_path(&dst).exists());
+    }
+
+    /// A game (9) with big, medium and lots of small files. Returns each file and its contents.
+    fn mixed_game(apps: &Path) -> Vec<(String, Vec<u8>)> {
+        write(&apps.join("appmanifest_9.acf"), br#""AppState" { "appid" "9" "name" "Mix" "installdir" "Mix" }"#);
+        let game = apps.join("common/Mix");
+        let mut files = vec![("big1".to_string(), BIG_FILE as usize + 5), ("big2".into(), BIG_FILE as usize)];
+        files.extend((0..6).map(|n| (format!("medium{n}"), STREAM_FILE as usize + n)));
+        files.extend((0..300).map(|n| (format!("small/{n}"), n * 37)));
+        let files: Vec<_> = files.into_iter().map(|(name, len)| (name, pattern(len))).collect();
+        for (name, data) in &files {
+            write(&game.join(name), data);
+        }
+        files
+    }
+
+    /// Copies [`mixed_game`], checks every file, and returns the most that were being copied at once.
+    fn copy_mixed(apps: &Path, files: &[(String, Vec<u8>)], opts: CopyOptions) -> usize {
+        let dst = disk_tempdir();
+        let job = Job::default();
+        let most = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let finished = Mutex::new(None);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    most.fetch_max(job.stats.active.load(Ordering::Relaxed), Ordering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            run(apps, dst.path(), &["9".into()], opts, &job, &|e| {
+                if let Event::Finished { succeeded, summary, .. } = e {
+                    *finished.lock().unwrap() = Some((succeeded, summary.unwrap().files));
+                }
+            });
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(*finished.lock().unwrap(), Some((1, files.len() as u64)), "{opts:?}");
+        assert_eq!(job.stats.active.load(Ordering::Relaxed), 0);
+        let out = dst.path().join("steamapps/common/Mix");
+        for (name, data) in files {
+            assert!(fs::read(out.join(name)).unwrap() == *data, "{name} differs with {opts:?}");
+        }
+        most.into_inner()
+    }
+
+    #[test]
+    fn every_mix_of_options_copies_everything() {
+        let src = tempfile::tempdir().unwrap();
+        let apps = src.path().join("steamapps");
+        let files = mixed_game(&apps);
+        for dynamic in [false, true] {
+            for unbuffered in [false, true] {
+                for parallel_reads in [false, true] {
+                    let opts = CopyOptions { dynamic, unbuffered, parallel_reads, ..CopyOptions::default() };
+                    let most = copy_mixed(&apps, &files, opts);
+                    let limit = if dynamic { DYNAMIC_LEVELS[DYNAMIC_LEVELS.len() - 1] } else { DEFAULT_WORKERS };
+                    assert!(most <= limit, "{most} at once with {opts:?}");
+                }
+            }
+        }
+        // The most workers, and the fewest.
+        copy_mixed(&apps, &files, CopyOptions { workers: 32, ..CopyOptions::default() });
+        copy_mixed(&apps, &files, CopyOptions { workers: 1, parallel_reads: true, ..CopyOptions::default() });
     }
 
     #[test]

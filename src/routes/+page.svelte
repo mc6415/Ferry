@@ -27,7 +27,7 @@
     type Platform,
   } from "$lib/api";
 
-  type QueueItem = { appid: string; name: string; size: number; status: "pending" | "active" | "done" | "failed" | "cancelled"; message: string };
+  type QueueItem = { appid: string; name: string; size: number; status: "pending" | "active" | "done" | "failed" | "cancelled"; message: string; summary?: CopySummary | null };
   type Progress = Extract<CopyEvent, { kind: "progress" }>;
 
   const store = {
@@ -463,7 +463,12 @@
     }
   }
 
-  const settingsDefault = $derived(workers === DEFAULT_WORKERS && !unbuffered);
+  let parallelReads = $state(store.get("parallelReads") === "1");
+  function setParallelReads(on: boolean) {
+    parallelReads = on;
+    store.set("parallelReads", on ? "1" : "");
+  }
+  const settingsDefault = $derived(workers === DEFAULT_WORKERS && !unbuffered && !parallelReads);
 
   function closeSettings() {
     settingsOpen = false;
@@ -787,12 +792,18 @@
     lastSample = null;
     copying = true;
     try {
-      await api.startCopy(steamapps, target, queue.map((q) => q.appid), workers === "dynamic" ? 16 : workers, unbuffered, workers === "dynamic", mode);
+      await api.startCopy(steamapps, target, queue.map((q) => q.appid), workers === "dynamic" ? 16 : workers, unbuffered, workers === "dynamic", parallelReads, mode);
     } catch (e) {
       copying = false;
       error = String(e);
     }
   }
+
+  /** Slow spells shorter than this aren't worth mentioning. */
+  const MIN_HELD_UP = 3;
+  const heldUp = (s: CopySummary) => s.destinationSeconds >= MIN_HELD_UP;
+  const longestWrite = (s: CopySummary) =>
+    s.longestWriteMs >= 1000 ? `${(s.longestWriteMs / 1000).toFixed(1)} s` : `${Math.round(s.longestWriteMs)} ms`;
 
   /** Can be turned back off until the current game finishes. */
   async function toggleStopAfter() {
@@ -827,6 +838,7 @@
       if (item) {
         item.status = e.ok ? "done" : e.message === "Cancelled" ? "cancelled" : "failed";
         item.message = e.message;
+        item.summary = e.summary;
       }
       if (e.ok) selected.delete(e.appid);
     } else {
@@ -1150,9 +1162,9 @@
             <svg class="spark" viewBox="0 0 120 26" width="120" height="26" aria-hidden="true"><polyline points={sparkline} /></svg>
           {/if}
           <span class="stat">{formatBytes(speedT.current)}/s</span>
-          {#if progress?.phase === "copying" && progress.workers}
-            <span class="stat" title={workers === "dynamic" ? "Files being copied at once, picked by Dynamic" : "Files being copied at once"}>
-              {progress.workers} at once{workers === "dynamic" ? " (dynamic)" : ""}
+          {#if progress?.phase === "copying" && progress.active}
+            <span class="stat" title="Files being copied right now">
+              {progress.active} at once{workers === "dynamic" ? " (dynamic)" : ""}
             </span>
           {/if}
           <span class="stat">{isFinite(overall.eta) ? formatDuration(etaT.current) : "–"} left</span>
@@ -1192,13 +1204,19 @@
       {/if}
       {#if !copying && result}
         {@const w = result.summary.waitingOn}
+        {@const slow = heldUp(result.summary)}
         <p class="result">
           <span>Averaged {formatBytes(result.summary.bytesPerSec)}/s</span>
-          {#if w}
+          {#if w && !(slow && w === "destination")}
             <span>
               {w === "destination" ? "Mostly waiting on the destination drive"
                 : w === "source" ? `Mostly waiting on the source${result.links.length ? " or network" : " drive"}`
                 : "Waiting on both the source and the destination"}
+            </span>
+          {/if}
+          {#if slow}
+            <span class="held-up">
+              Held up by the destination drive for {formatDuration(result.summary.destinationSeconds)} (longest write {longestWrite(result.summary)})
             </span>
           {/if}
           {#if result.links.length}
@@ -1206,7 +1224,7 @@
           {/if}
           <button class="link" onclick={openLogs}>Open logs</button>
         </p>
-        {#if w === "destination"}
+        {#if slow || w === "destination"}
           <p class="result">If it's an SSD that slowed down partway through, leaving this PC on and idle for a while may help it recover.</p>
         {/if}
         {#if logsError}<p class="error">{@render icon("alert", 14)}{logsError}</p>{/if}
@@ -1223,7 +1241,9 @@
             </span>
             {#if !imgFailed.has(q.appid)}<img class="qthumb" src={imgSrc(q.appid)} alt="" />{:else}<span></span>{/if}
             <span class="qn">{q.name}</span>
-            <span class="hint">{q.message || formatBytes(q.size)}</span>
+            <span class="hint">
+              {q.message || formatBytes(q.size)}{#if q.summary && q.status === "done"}{" "}· {formatBytes(q.summary.bytesPerSec)}/s{#if heldUp(q.summary)}{" "}· <span class="held-up" title="Longest write: {longestWrite(q.summary)}">drive held it up for {formatDuration(q.summary.destinationSeconds)}</span>{/if}{/if}
+            </span>
           </li>
         {/each}
       </ul>
@@ -1329,6 +1349,17 @@
         </p>
       </div>
 
+      <div class="setting">
+        <label class="setting-toggle">
+          <input type="checkbox" checked={parallelReads} onchange={(e) => setParallelReads(e.currentTarget.checked)} />
+          <span class="setting-title">Parallel reads for big files (experimental)</span>
+        </label>
+        <p class="setting-help">
+          Reads up to 4 parts of a file over 64&nbsp;MB at once when little else is being copied. May speed up
+          games with one huge file over a fast network. Best left off if the games are on a hard drive.
+        </p>
+      </div>
+
       {#if trimDrive}
         <div class="setting">
           <div class="setting-title">Optimise drive (TRIM)</div>
@@ -1358,7 +1389,7 @@
 
       <div class="settings-foot">
         {#if copying}<span class="setting-help foot-note">Changes apply from the next copy.</span>{/if}
-        <button class="small" disabled={settingsDefault} onclick={() => { setWorkers(DEFAULT_WORKERS); setUnbuffered(false); }}>Reset to defaults</button>
+        <button class="small" disabled={settingsDefault} onclick={() => { setWorkers(DEFAULT_WORKERS); setUnbuffered(false); setParallelReads(false); }}>Reset to defaults</button>
       </div>
     </div>
   {/if}
@@ -1806,6 +1837,7 @@
   .job-head button { height: 30px; font-size: 13px; }
   .job-head button.on { border-color: var(--accent); color: var(--accent-text); }
   .result { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 0; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .held-up { color: var(--warn); }
   .result .link { height: auto; padding: 0; border: none; background: none; color: var(--accent-text); font-size: inherit; }
   .result .link:hover:not(:disabled) { background: none; text-decoration: underline; }
   .stat { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }

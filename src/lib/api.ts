@@ -31,13 +31,17 @@ export interface Link {
   mbps: number | null;
 }
 
-/** How a whole batch went. */
+/** How a whole batch, or one game in it, went. */
 export interface CopySummary {
   bytes: number;
+  files: number;
   seconds: number;
   bytesPerSec: number;
   /** Null when the copy was too short to tell. */
   waitingOn: WaitingOn | null;
+  /** How long it was mostly waiting on the destination drive, which `waitingOn` can hide. */
+  destinationSeconds: number;
+  longestWriteMs: number;
 }
 
 export type CopyEvent =
@@ -54,12 +58,14 @@ export type CopyEvent =
       filesTotal: number;
       skippedFiles: number;
       currentFile: string;
-      /** Files being copied at once right now. */
+      /** The most files that can be copied at once right now. */
       workers: number;
+      /** Files actually being copied. */
+      active: number;
       /** What the last few seconds were mostly spent waiting on. */
       waitingOn: WaitingOn | null;
     }
-  | { kind: "gameDone"; appid: string; name: string; ok: boolean; message: string }
+  | { kind: "gameDone"; appid: string; name: string; ok: boolean; message: string; summary: CopySummary | null }
   | {
       kind: "finished";
       cancelled: boolean;
@@ -89,8 +95,9 @@ export const api = {
     workers: number,
     unbuffered: boolean,
     dynamic: boolean,
+    parallelReads: boolean,
     mode: "copy" | "move" = "copy",
-  ) => invoke<void>("start_copy", { steamapps, targetLibrary, appids, workers, unbuffered, dynamic, mode }),
+  ) => invoke<void>("start_copy", { steamapps, targetLibrary, appids, workers, unbuffered, dynamic, parallelReads, mode }),
   cancelCopy: () => invoke<void>("cancel_copy"),
   /** Turns "Stop after this game" on or off for the running copy. */
   stopAfterGame: (on: boolean) => invoke<void>("stop_after_game", { on }),

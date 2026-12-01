@@ -3,6 +3,20 @@
 What's new in each version of Ferry. When a version is released, its section here becomes the
 release notes on GitHub.
 
+## 0.7.1
+
+- **Clearer summaries:** Ferry now says how long the destination drive held up a copy, and its
+  longest write, even if the rest of the batch was waiting on something else. Each game shows
+  its own speed and any hold-ups too.
+- The copy view now shows how many files are really being copied, rather than the most that
+  could be.
+- **Logs** now include totals for each game, how many files were copied and were being copied
+  each second, and when the destination drive was holding things up. Time spent opening files
+  is kept apart from reading them, except for big files using parallel reads.
+- Added **Parallel reads for big files** to Settings (experimental, off by default). It reads
+  up to 4 parts of a big file at once when little else is being copied, which may help games
+  with one huge file over a fast network. Files are still written in order.
+
 ## 0.7.0
 
 - When a copy or move finishes, Ferry shows its **average speed** and, unless it was too short

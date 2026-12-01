@@ -128,6 +128,16 @@ Slow copies:
   which it can't tell apart) and writing, closing and renaming files (the destination drive).
   Short copies don't show it. It can't see an SSD's cache, or say why a drive is slow. A fast
   copy is always waiting on something, so it doesn't mean there's a problem.
+- **Held up by the destination drive** adds up the time when writing, closing and renaming files
+  took most of the workers' time, to the nearest second or so. It shows slow spells that the
+  overall result can hide. Times under 3 seconds aren't shown.
+- Games with lots of small files are slow because each file has to be opened and finished
+  separately, and antivirus scanning can add a lot to that. Setting **Parallel file copies** to
+  8 may help.
+- **Parallel reads for big files** shares 4 reads between the files of 4 MB or more being
+  copied, so one big file on its own gets all 4. Each file is still written from start to
+  end. It's experimental: compare the logs with it on and off. With it on, `read` in the logs
+  is the time spent waiting for the next part of a big file, including opening it again.
 - Without unbuffered writes, the system can hold writes in memory, which hides a slow drive for
   a while. Files under 64 MB are always written that way. The logs keep the two kinds apart.
 - The network speeds shown are this PC's links. The other PC's link, or one between switches,

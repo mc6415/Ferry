@@ -27,6 +27,9 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 const LIVE_SAMPLES: usize = 10;
 /// How many samples go by between checks for a changed network link.
 const LINK_CHECK_SAMPLES: usize = 5;
+/// A sample where workers spent less than this share of it on anything that finished says
+/// nothing new, e.g. while they're all stuck in one long write.
+const MIN_SAMPLE_BUSY: f64 = 0.25;
 /// Copies shorter or smaller than this say too little to name what they were waiting on.
 const MIN_VERDICT_TIME: Duration = Duration::from_secs(10);
 const MIN_VERDICT_BYTES: u64 = 1 << 30;
@@ -49,7 +52,10 @@ pub enum WaitingOn {
 /// Time spent in each kind of work, added up over all workers (so it can exceed real time).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Times {
-    /// Opening and reading source files.
+    /// Opening source files, which is most of the work for lots of small ones. With parallel
+    /// reads it's part of `read` instead.
+    pub open: Duration,
+    /// Reading source files. With parallel reads, waiting for the next chunk to arrive.
     pub read: Duration,
     /// Unbuffered writes, which wait for the drive.
     pub direct_write: Duration,
@@ -61,7 +67,14 @@ pub struct Times {
 
 impl Times {
     pub fn total(&self) -> Duration {
-        self.read + self.direct_write + self.buffered_write + self.finish
+        self.open + self.read + self.direct_write + self.buffered_write + self.finish
+    }
+
+    /// Whether workers were mostly waiting on the destination over a sample this long. `None`
+    /// if too little finished to say.
+    fn held_up_by_destination(&self, sample: Duration) -> Option<bool> {
+        let enough = self.total().as_secs_f64() >= sample.as_secs_f64() * MIN_SAMPLE_BUSY;
+        self.waiting_on().filter(|_| enough).map(|w| w == WaitingOn::Destination)
     }
 
     fn waiting_on(&self) -> Option<WaitingOn> {
@@ -69,7 +82,7 @@ impl Times {
         if total <= 0.0 {
             return None;
         }
-        let source = self.read.as_secs_f64() / total;
+        let source = (self.open + self.read).as_secs_f64() / total;
         Some(if source >= 0.6 {
             WaitingOn::Source
         } else if source <= 0.4 {
@@ -81,6 +94,7 @@ impl Times {
 
     fn since(&self, earlier: &Times) -> Times {
         Times {
+            open: self.open.saturating_sub(earlier.open),
             read: self.read.saturating_sub(earlier.read),
             direct_write: self.direct_write.saturating_sub(earlier.direct_write),
             buffered_write: self.buffered_write.saturating_sub(earlier.buffered_write),
@@ -89,6 +103,7 @@ impl Times {
     }
 
     fn add(&mut self, o: &Times) {
+        self.open += o.open;
         self.read += o.read;
         self.direct_write += o.direct_write;
         self.buffered_write += o.buffered_write;
@@ -97,6 +112,7 @@ impl Times {
 
     fn to_json(self) -> Value {
         json!({
+            "open": ms(self.open),
             "read": ms(self.read),
             "directWrite": ms(self.direct_write),
             "bufferedWrite": ms(self.buffered_write),
@@ -118,6 +134,7 @@ pub struct FileTiming {
 /// Counters for a whole batch, updated by the workers as they go.
 #[derive(Default)]
 pub struct Stats {
+    open_ns: AtomicU64,
     read_ns: AtomicU64,
     direct_ns: AtomicU64,
     buffered_ns: AtomicU64,
@@ -127,10 +144,18 @@ pub struct Stats {
     /// Slowest single read and write since the last sample.
     max_read_ns: AtomicU64,
     max_write_ns: AtomicU64,
+    /// Slowest single write since [`Stats::take_longest_write`].
+    longest_write_ns: AtomicU64,
+    /// Files finished.
+    files: AtomicU64,
+    /// Real time mostly spent waiting on the destination, added up by the sampler.
+    destination_ns: AtomicU64,
     /// Real time spent copying files, leaving out scanning and tidying up.
     copying_ns: AtomicU64,
-    /// Files being copied at once. Only used in the log.
+    /// The most files that could be copied at once. Only used in the log.
     pub workers: AtomicUsize,
+    /// How many files are being copied right now.
+    pub active: AtomicUsize,
     /// The live [`WaitingOn`], as set by the sampler.
     live: AtomicU8,
 }
@@ -139,7 +164,85 @@ fn ns(d: Duration) -> u64 {
     d.as_nanos().min(u64::MAX as u128) as u64
 }
 
+/// Everything [`Stats`] adds up, at one moment. The difference between two covers the time
+/// between them, e.g. one game.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Totals {
+    times: Times,
+    direct_bytes: u64,
+    buffered_bytes: u64,
+    files: u64,
+    copying: Duration,
+    destination: Duration,
+}
+
+impl Totals {
+    pub fn since(&self, earlier: &Totals) -> Totals {
+        Totals {
+            times: self.times.since(&earlier.times),
+            direct_bytes: self.direct_bytes - earlier.direct_bytes,
+            buffered_bytes: self.buffered_bytes - earlier.buffered_bytes,
+            files: self.files - earlier.files,
+            copying: self.copying - earlier.copying,
+            destination: self.destination - earlier.destination,
+        }
+    }
+
+    /// `None` if nothing was copied (e.g. it was all renames).
+    pub fn summary(&self, longest_write: Duration) -> Option<Summary> {
+        let bytes = self.direct_bytes + self.buffered_bytes;
+        if bytes == 0 || self.copying.is_zero() {
+            return None;
+        }
+        let long_enough = self.copying >= MIN_VERDICT_TIME && bytes >= MIN_VERDICT_BYTES;
+        Some(Summary {
+            bytes,
+            files: self.files,
+            seconds: self.copying.as_secs_f64(),
+            bytes_per_sec: bytes as f64 / self.copying.as_secs_f64(),
+            waiting_on: if long_enough { self.times.waiting_on() } else { None },
+            destination_seconds: self.destination.min(self.copying).as_secs_f64(),
+            longest_write_ms: ms(longest_write),
+        })
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "timesMs": self.times.to_json(),
+            "directBytes": self.direct_bytes,
+            "bufferedBytes": self.buffered_bytes,
+            "files": self.files,
+        })
+    }
+}
+
 impl Stats {
+    pub fn opened(&self, file: &mut FileTiming, took: Duration) {
+        file.times.open += took;
+        self.open_ns.fetch_add(ns(took), Relaxed);
+    }
+
+    pub fn file_done(&self) {
+        self.files.fetch_add(1, Relaxed);
+    }
+
+    /// The slowest single write since this was last called.
+    pub fn take_longest_write(&self) -> Duration {
+        Duration::from_nanos(self.longest_write_ns.swap(0, Relaxed))
+    }
+
+    pub fn totals(&self) -> Totals {
+        let (direct_bytes, buffered_bytes) = self.bytes();
+        Totals {
+            times: self.times(),
+            direct_bytes,
+            buffered_bytes,
+            files: self.files.load(Relaxed),
+            copying: Duration::from_nanos(self.copying_ns.load(Relaxed)),
+            destination: Duration::from_nanos(self.destination_ns.load(Relaxed)),
+        }
+    }
+
     pub fn read(&self, file: &mut FileTiming, took: Duration) {
         file.times.read += took;
         file.max_read = file.max_read.max(took);
@@ -150,6 +253,7 @@ impl Stats {
     pub fn wrote(&self, file: &mut FileTiming, direct: bool, bytes: usize, took: Duration) {
         file.max_write = file.max_write.max(took);
         self.max_write_ns.fetch_max(ns(took), Relaxed);
+        self.longest_write_ns.fetch_max(ns(took), Relaxed);
         if direct {
             file.times.direct_write += took;
             file.direct_bytes += bytes as u64;
@@ -175,6 +279,7 @@ impl Stats {
     fn times(&self) -> Times {
         let get = |a: &AtomicU64| Duration::from_nanos(a.load(Relaxed));
         Times {
+            open: get(&self.open_ns),
             read: get(&self.read_ns),
             direct_write: get(&self.direct_ns),
             buffered_write: get(&self.buffered_ns),
@@ -205,40 +310,23 @@ impl Stats {
         };
         self.live.store(n, Relaxed);
     }
-
-    /// Totals for the batch, or `None` if it didn't copy anything (e.g. it was all renames).
-    pub fn summary(&self) -> Option<Summary> {
-        let (direct, buffered) = self.bytes();
-        let bytes = direct + buffered;
-        let took = Duration::from_nanos(self.copying_ns.load(Relaxed));
-        if bytes == 0 || took.is_zero() {
-            return None;
-        }
-        let long_enough = took >= MIN_VERDICT_TIME && bytes >= MIN_VERDICT_BYTES;
-        Some(Summary {
-            bytes,
-            seconds: took.as_secs_f64(),
-            bytes_per_sec: bytes as f64 / took.as_secs_f64(),
-            waiting_on: if long_enough { self.times().waiting_on() } else { None },
-        })
-    }
-
-    fn totals_json(&self) -> Value {
-        let (direct, buffered) = self.bytes();
-        json!({ "timesMs": self.times().to_json(), "directBytes": direct, "bufferedBytes": buffered })
-    }
 }
 
-/// How a batch went, for the end-of-copy summary.
+/// How a batch, or one game in it, went.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub bytes: u64,
+    pub files: u64,
     /// Time spent copying, leaving out scanning and tidying up.
     pub seconds: f64,
     pub bytes_per_sec: f64,
-    /// Left out for copies too short to tell.
+    /// What most of the time went on overall. Left out for copies too short to tell. This can
+    /// hide a slow spell, which is what `destination_seconds` is for.
     pub waiting_on: Option<WaitingOn>,
+    /// How long the copy was mostly waiting on the destination, to the nearest second or so.
+    pub destination_seconds: f64,
+    pub longest_write_ms: f64,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -252,12 +340,20 @@ fn ms(d: Duration) -> f64 {
 pub fn sample_until(done: &Receiver<()>, stats: &Stats, log: Option<&JobLog>) {
     let (mut last_t, mut last_times, mut last_bytes) = (Instant::now(), stats.times(), stats.bytes());
     let mut recent: VecDeque<Times> = VecDeque::new();
+    let mut last_files = stats.files.load(Relaxed);
+    let mut held_up = false;
     let mut links = net::links();
     let mut n = 0usize;
     loop {
         let stopping = !matches!(done.recv_timeout(SAMPLE_EVERY), Err(RecvTimeoutError::Timeout));
         let (t, times, bytes) = (Instant::now(), stats.times(), stats.bytes());
         let delta = times.since(&last_times);
+        let (files, active) = (stats.files.load(Relaxed), stats.active.load(Relaxed));
+        // With nothing new to go on, a stall that's still going counts as more of the same.
+        held_up = delta.held_up_by_destination(t - last_t).unwrap_or(held_up && active > 0);
+        if held_up {
+            stats.destination_ns.fetch_add(ns(t - last_t), Relaxed);
+        }
         recent.push_back(delta);
         if recent.len() > LIVE_SAMPLES {
             recent.pop_front();
@@ -281,7 +377,10 @@ pub fn sample_until(done: &Receiver<()>, stats: &Stats, log: Option<&JobLog>) {
                 "timesMs": delta.to_json(),
                 "maxReadMs": ms(Duration::from_nanos(stats.max_read_ns.swap(0, Relaxed))),
                 "maxWriteMs": ms(Duration::from_nanos(stats.max_write_ns.swap(0, Relaxed))),
+                "files": files - last_files,
                 "workers": stats.workers.load(Relaxed),
+                "active": active,
+                "heldUpByDestination": held_up,
             }));
             n += 1;
             if n.is_multiple_of(LINK_CHECK_SAMPLES) && !stopping {
@@ -295,7 +394,7 @@ pub fn sample_until(done: &Receiver<()>, stats: &Stats, log: Option<&JobLog>) {
         if stopping {
             return;
         }
-        (last_t, last_times, last_bytes) = (t, times, bytes);
+        (last_t, last_times, last_bytes, last_files) = (t, times, bytes, files);
     }
 }
 
@@ -349,12 +448,21 @@ impl JobLog {
     }
 
     /// Adds a batch's last line.
-    pub fn add_end(&self, stats: &Stats, mut fields: Value) {
+    pub fn add_end(&self, totals: Totals, summary: &Option<Summary>, fields: Value) {
+        self.add_totals("end", totals, summary, fields);
+    }
+
+    /// Adds a finished game.
+    pub fn add_game_done(&self, totals: Totals, summary: &Option<Summary>, fields: Value) {
+        self.add_totals("gameDone", totals, summary, fields);
+    }
+
+    fn add_totals(&self, kind: &str, totals: Totals, summary: &Option<Summary>, mut fields: Value) {
         if let Some(o) = fields.as_object_mut() {
-            o.insert("summary".into(), json!(stats.summary()));
-            o.insert("totals".into(), stats.totals_json());
+            o.insert("summary".into(), json!(summary));
+            o.insert("totals".into(), totals.to_json());
         }
-        self.add("end", fields);
+        self.add(kind, fields);
     }
 
     /// Adds a copied file. `started` is when its copy began.
@@ -471,7 +579,7 @@ mod tests {
 
     fn secs(read: u64, direct: u64, buffered: u64, finish: u64) -> Times {
         let s = Duration::from_secs;
-        Times { read: s(read), direct_write: s(direct), buffered_write: s(buffered), finish: s(finish) }
+        Times { open: Duration::ZERO, read: s(read), direct_write: s(direct), buffered_write: s(buffered), finish: s(finish) }
     }
 
     fn read_lines(path: &Path) -> Vec<Value> {
@@ -505,27 +613,69 @@ mod tests {
     #[test]
     fn summary_only_blames_something_after_a_long_enough_copy() {
         let stats = Stats::default();
-        assert!(stats.summary().is_none());
+        assert!(stats.totals().summary(Duration::ZERO).is_none());
 
         let mut f = FileTiming::default();
         stats.wrote(&mut f, true, 1 << 20, Duration::from_secs(2));
         stats.copied_for(Duration::from_secs(2));
-        let s = stats.summary().unwrap();
+        let s = stats.totals().summary(Duration::ZERO).unwrap();
         assert_eq!((s.bytes, s.waiting_on), (1 << 20, None));
 
         stats.wrote(&mut f, true, 2 << 30, Duration::from_secs(60));
         stats.copied_for(Duration::from_secs(18));
-        let s = stats.summary().unwrap();
+        let s = stats.totals().summary(Duration::ZERO).unwrap();
         assert_eq!(s.waiting_on, Some(WaitingOn::Destination));
         assert_eq!(s.seconds, 20.0);
         assert_eq!(f.max_write, Duration::from_secs(60));
     }
 
     #[test]
+    fn opening_files_counts_as_waiting_on_the_source() {
+        let t = Times { open: Duration::from_secs(8), ..secs(1, 1, 0, 0) };
+        assert_eq!(t.waiting_on(), Some(WaitingOn::Source));
+    }
+
+    #[test]
+    fn only_says_whats_holding_a_copy_up_when_theres_enough_to_go_on() {
+        let sample = Duration::from_secs(1);
+        assert_eq!(secs(0, 4, 0, 0).held_up_by_destination(sample), Some(true));
+        assert_eq!(secs(4, 0, 0, 0).held_up_by_destination(sample), Some(false));
+        assert_eq!(Times::default().held_up_by_destination(sample), None);
+        let brief = Times { direct_write: Duration::from_millis(100), ..Times::default() };
+        assert_eq!(brief.held_up_by_destination(sample), None);
+    }
+
+    #[test]
+    fn a_slow_spell_isnt_hidden_by_the_rest_of_the_batch() {
+        // Like the real log this came from: mostly small files from the share, then 18 s of
+        // slow writes.
+        let stats = Stats::default();
+        let mut f = FileTiming::default();
+        stats.read(&mut f, Duration::from_secs(126));
+        stats.copied_for(Duration::from_secs(33));
+        let first_games = stats.totals();
+        assert_eq!(stats.take_longest_write(), Duration::ZERO);
+
+        stats.wrote(&mut f, true, 9 << 30, Duration::from_secs(63));
+        stats.destination_ns.fetch_add(ns(Duration::from_secs(18)), Relaxed);
+        stats.copied_for(Duration::from_secs(20));
+        stats.file_done();
+
+        let batch = stats.totals().summary(Duration::from_millis(2187)).unwrap();
+        assert_eq!(batch.waiting_on, Some(WaitingOn::Source));
+        assert_eq!((batch.destination_seconds, batch.longest_write_ms), (18.0, 2187.0));
+        let game = stats.totals().since(&first_games).summary(stats.take_longest_write()).unwrap();
+        assert_eq!((game.waiting_on, game.files), (Some(WaitingOn::Destination), 1));
+        assert_eq!((game.seconds, game.destination_seconds, game.longest_write_ms), (20.0, 18.0, 63_000.0));
+        assert_eq!(stats.take_longest_write(), Duration::ZERO, "starts again for the next game");
+    }
+
+    #[test]
     fn keeps_direct_and_buffered_writes_apart() {
         let stats = Stats::default();
         let mut f = FileTiming::default();
-        stats.read(&mut f, Duration::from_millis(5));
+        stats.opened(&mut f, Duration::from_millis(1));
+        stats.read(&mut f, Duration::from_millis(4));
         stats.wrote(&mut f, true, 100, Duration::from_millis(7));
         stats.wrote(&mut f, false, 30, Duration::from_millis(1));
         stats.finish(&mut f, Duration::from_millis(2));
@@ -542,7 +692,7 @@ mod tests {
         let log = JobLog::start(logs.clone(), "copy");
         log.add_start(json!({ "mode": "copy" }));
         log.add_file("42", Path::new("a.bin"), 5, Instant::now(), Duration::from_millis(3), &FileTiming::default());
-        log.add_end(&Stats::default(), json!({ "cancelled": false }));
+        log.add_end(Totals::default(), &None, json!({ "cancelled": false }));
         drop(log);
 
         let path = only_file(&logs);
